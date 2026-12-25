@@ -119,9 +119,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Transcribe a local audio file (WAV, MP3, OGG, FLAC)
+    /// Transcribe a local audio or video file (WAV, MP3, OGG, FLAC, M4A, MP4)
     File {
-        /// Path to an audio file (any sample rate or channel count)
+        /// Path to an audio/video file (any sample rate or channel count)
         path: PathBuf,
         /// Split the file into per-utterance VAD segments with individual timestamps
         #[arg(long)]
@@ -279,11 +279,9 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
     let mut detector = EndpointDetector::new(vad, ep_config);
 
     // Open the mic first so a mic/permission error exits cleanly without leaving
-    // a detached ONNX Runtime loader thread mid-initialization.
+    // a detached ONNX Runtime worker thread mid-initialization.
     let mut mic = MicCapture::start()?;
-    let loader = std::thread::spawn(move || MoonshineTranscriber::load(kind, &model_paths, threads));
-    let mut transcriber: Option<MoonshineTranscriber> = None;
-    let mut loader = Some(loader);
+    let mut worker = TranscriptionWorker::spawn(kind, model_paths, threads);
 
     if cli.stream {
         eprintln!("yappy: listening (Ctrl+C to stop)...");
@@ -297,38 +295,54 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
     let mut last_partial_at = Instant::now();
     let mut last_partial_text = String::new();
     let mut showing_preview = false;
+    let mut utterance_id: u64 = 0;
+    let mut partial_in_flight = false;
+    let mut pending_finals: usize = 0;
+    let mut model_ready = false;
 
     while !interrupted.load(Ordering::SeqCst) {
-        if loader.as_ref().is_some_and(|h| h.is_finished()) {
-            resolve_transcriber(&mut transcriber, &mut loader)?;
-        }
-        match mic.recv_timeout(Duration::from_millis(50)) {
-            CaptureEvent::Chunk(chunk) => {
-                let segments = detector.push_samples(&chunk)?;
-                for seg in segments {
-                    if interrupted.load(Ordering::SeqCst) {
-                        drop(mic);
-                        clear_live_preview(&mut showing_preview);
-                        join_loader_quietly(&mut loader);
-                        return Ok(());
+        // Drain completed worker results without blocking mic/VAD capture.
+        while let Ok(msg) = worker.results.try_recv() {
+            match msg {
+                WorkerResult::Ready => {
+                    model_ready = true;
+                }
+                WorkerResult::LoadError(err) => {
+                    drop(mic);
+                    clear_live_preview(&mut showing_preview);
+                    return Err(err);
+                }
+                WorkerResult::Partial {
+                    utterance_id: uid,
+                    text,
+                    start_ms,
+                    end_ms,
+                    model,
+                } => {
+                    partial_in_flight = false;
+                    last_partial_at = Instant::now();
+                    if uid == utterance_id && detector.in_speech() && !text.is_empty() && text != last_partial_text {
+                        last_partial_text = text.clone();
+                        if cli.json {
+                            let ev = StreamEvent::Partial {
+                                text,
+                                start_ms,
+                                end_ms,
+                                model,
+                            };
+                            emit_event(&ev)?;
+                        } else if !cli.srt {
+                            render_live_preview(&text, &mut showing_preview);
+                        }
                     }
-                    let t = resolve_transcriber(&mut transcriber, &mut loader)?;
-                    let start = Instant::now();
-                    let text = t.transcribe(&seg.samples)?;
-                    let inference_ms = start.elapsed().as_millis() as u64;
-
+                }
+                WorkerResult::Final(res) => {
+                    pending_finals = pending_finals.saturating_sub(1);
                     clear_live_preview(&mut showing_preview);
                     last_partial_text.clear();
-
-                    if !text.is_empty() {
-                        let out = TranscriptSegment {
-                            text,
-                            start_ms: seg.start_ms,
-                            end_ms: seg.end_ms,
-                            model: t.model_name().to_string(),
-                            inference_ms,
-                        };
-                        emit_final(&out, cli.json, cli.srt, cli.live, &mut srt_index)?;
+                    let seg = res?;
+                    if !seg.text.is_empty() {
+                        emit_final(&seg, cli.json, cli.srt, cli.live, &mut srt_index)?;
                         emitted_any = true;
                         if !cli.stream {
                             drop(mic);
@@ -336,39 +350,60 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
                         }
                     }
                 }
+            }
+        }
 
-                // Live partial updates while the user is actively speaking.
+        match mic.recv_timeout(Duration::from_millis(25)) {
+            CaptureEvent::Chunk(chunk) => {
+                let was_in_speech = detector.in_speech();
+                let segments = detector.push_samples(&chunk)?;
+                if !was_in_speech && detector.in_speech() {
+                    utterance_id = utterance_id.wrapping_add(1);
+                    last_partial_text.clear();
+                }
+
+                for seg in segments {
+                    if interrupted.load(Ordering::SeqCst) {
+                        drop(mic);
+                        clear_live_preview(&mut showing_preview);
+                        return Ok(());
+                    }
+                    if !cli.stream && pending_finals > 0 {
+                        break;
+                    }
+                    utterance_id = utterance_id.wrapping_add(1);
+                    pending_finals += 1;
+                    worker.send(WorkerJob::Final {
+                        samples: seg.samples,
+                        start_ms: seg.start_ms,
+                        end_ms: seg.end_ms,
+                    });
+                    if !cli.stream {
+                        break;
+                    }
+                }
+
+                // Non-blocking live partial dispatch while actively speaking.
                 if cli.live
+                    && model_ready
+                    && !partial_in_flight
+                    && pending_finals == 0
                     && detector.in_speech()
                     && last_partial_at.elapsed() >= partial_interval
                 {
-                    if let Some(t) = transcriber.as_mut() {
-                        let active = detector.active_samples();
-                        let max_partial_samples =
-                            yappy_core::moonshine::MAX_SINGLE_PASS_SECONDS * TARGET_SAMPLE_RATE as usize;
-                        // Wait until ~320 ms of speech is buffered, and skip re-transcribing
-                        // past a single encoder window so live partials never stall VAD.
-                        if active.len() >= (TARGET_SAMPLE_RATE as usize / 3)
-                            && active.len() <= max_partial_samples
-                        {
-                            if let Ok(partial) = t.transcribe(active) {
-                                if !partial.is_empty() && partial != last_partial_text {
-                                    last_partial_text = partial.clone();
-                                    if cli.json {
-                                        let ev = StreamEvent::Partial {
-                                            text: partial,
-                                            start_ms: detector.active_start_ms(),
-                                            end_ms: detector.current_ms(),
-                                            model: t.model_name().to_string(),
-                                        };
-                                        emit_event(&ev)?;
-                                    } else {
-                                        render_live_preview(&partial, &mut showing_preview);
-                                    }
-                                }
-                            }
-                            last_partial_at = Instant::now();
-                        }
+                    let active = detector.active_samples();
+                    let max_partial_samples =
+                        yappy_core::moonshine::MAX_SINGLE_PASS_SECONDS * TARGET_SAMPLE_RATE as usize;
+                    if active.len() >= (TARGET_SAMPLE_RATE as usize / 3)
+                        && active.len() <= max_partial_samples
+                    {
+                        partial_in_flight = true;
+                        worker.send(WorkerJob::Partial {
+                            utterance_id,
+                            samples: active.to_vec(),
+                            start_ms: detector.active_start_ms(),
+                            end_ms: detector.current_ms(),
+                        });
                     }
                 }
             }
@@ -380,35 +415,174 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
     drop(mic);
     clear_live_preview(&mut showing_preview);
     if interrupted.load(Ordering::SeqCst) {
-        join_loader_quietly(&mut loader);
         return Ok(());
     }
 
-    if let Some(seg) = detector.flush() {
-        let t = resolve_transcriber(&mut transcriber, &mut loader)?;
-        let start = Instant::now();
-        let text = t.transcribe(&seg.samples)?;
-        let inference_ms = start.elapsed().as_millis() as u64;
-        if !text.is_empty() {
-            let out = TranscriptSegment {
-                text,
+    if (cli.stream || pending_finals == 0) && detector.in_speech() {
+        if let Some(seg) = detector.flush() {
+            worker.send(WorkerJob::Final {
+                samples: seg.samples,
                 start_ms: seg.start_ms,
                 end_ms: seg.end_ms,
-                model: t.model_name().to_string(),
-                inference_ms,
-            };
-            emit_final(&out, cli.json, cli.srt, cli.live, &mut srt_index)?;
-            emitted_any = true;
+            });
         }
     }
 
-    join_loader_quietly(&mut loader);
+    // Close the job channel so the worker exits after finishing queued Final jobs.
+    worker.close_input();
+    for msg in &worker.results {
+        match msg {
+            WorkerResult::LoadError(err) => return Err(err),
+            WorkerResult::Final(res) => {
+                let seg = res?;
+                if !seg.text.is_empty() {
+                    emit_final(&seg, cli.json, cli.srt, cli.live, &mut srt_index)?;
+                    emitted_any = true;
+                    if !cli.stream {
+                        break;
+                    }
+                }
+            }
+            WorkerResult::Ready | WorkerResult::Partial { .. } => {}
+        }
+    }
+    drop(worker);
 
     if !emitted_any && cli.fail_empty {
         return Err(Error::Audio("no speech detected".into()));
     }
 
     Ok(())
+}
+
+enum WorkerJob {
+    Partial {
+        utterance_id: u64,
+        samples: Vec<f32>,
+        start_ms: u64,
+        end_ms: u64,
+    },
+    Final {
+        samples: Vec<f32>,
+        start_ms: u64,
+        end_ms: u64,
+    },
+}
+
+enum WorkerResult {
+    Ready,
+    LoadError(Error),
+    Partial {
+        utterance_id: u64,
+        text: String,
+        start_ms: u64,
+        end_ms: u64,
+        model: String,
+    },
+    Final(Result<TranscriptSegment>),
+}
+
+struct TranscriptionWorker {
+    jobs: Option<std::sync::mpsc::Sender<WorkerJob>>,
+    results: std::sync::mpsc::Receiver<WorkerResult>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TranscriptionWorker {
+    fn spawn(
+        kind: ModelKind,
+        paths: yappy_core::models::MoonshineModelPaths,
+        threads: usize,
+    ) -> Self {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<WorkerJob>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<WorkerResult>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            let mut transcriber = match MoonshineTranscriber::load(kind, &paths, threads) {
+                Ok(t) => {
+                    let _ = res_tx.send(WorkerResult::Ready);
+                    t
+                }
+                Err(err) => {
+                    let _ = res_tx.send(WorkerResult::LoadError(err));
+                    return;
+                }
+            };
+
+            while !stop_worker.load(Ordering::SeqCst) {
+                let Ok(job) = job_rx.recv() else {
+                    break;
+                };
+                if stop_worker.load(Ordering::SeqCst) {
+                    break;
+                }
+                match job {
+                    WorkerJob::Partial {
+                        utterance_id,
+                        samples,
+                        start_ms,
+                        end_ms,
+                    } => {
+                        let text = transcriber.transcribe(&samples).unwrap_or_default();
+                        let _ = res_tx.send(WorkerResult::Partial {
+                            utterance_id,
+                            text,
+                            start_ms,
+                            end_ms,
+                            model: transcriber.model_name().to_string(),
+                        });
+                    }
+                    WorkerJob::Final {
+                        samples,
+                        start_ms,
+                        end_ms,
+                    } => {
+                        let start = Instant::now();
+                        let res = transcriber.transcribe(&samples).map(|text| TranscriptSegment {
+                            text,
+                            start_ms,
+                            end_ms,
+                            model: transcriber.model_name().to_string(),
+                            inference_ms: start.elapsed().as_millis() as u64,
+                        });
+                        if res_tx.send(WorkerResult::Final(res)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            jobs: Some(job_tx),
+            results: res_rx,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn send(&self, job: WorkerJob) {
+        if let Some(tx) = &self.jobs {
+            let _ = tx.send(job);
+        }
+    }
+
+    fn close_input(&mut self) {
+        self.jobs.take();
+    }
+}
+
+impl Drop for TranscriptionWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.jobs.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn join_loader_quietly(loader: &mut Option<std::thread::JoinHandle<Result<MoonshineTranscriber>>>) {

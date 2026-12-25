@@ -17,8 +17,8 @@ use symphonia::core::probe::Hint;
 
 use crate::{Error, Result, TARGET_SAMPLE_RATE};
 
-/// Load any supported audio file (WAV, MP3, OGG Vorbis, FLAC), mix down to mono,
-/// and resample to 16 kHz `f32` PCM.
+/// Load any supported audio or video file (WAV, MP3, OGG Vorbis, FLAC, M4A/MP4 AAC),
+/// mix down to mono, and resample to 16 kHz `f32` PCM.
 pub fn load_audio_16k(path: impl AsRef<Path>) -> Result<Vec<f32>> {
     let path = path.as_ref();
     let is_wav = path
@@ -236,13 +236,14 @@ pub fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> 
     out
 }
 
-/// Stateful linear resampler that preserves fractional phase across streaming chunks.
-///
-/// Prevents phase resets and boundary clicks on non-integer ratios such as 44.1 kHz -> 16 kHz.
+/// Stateful linear resampler with a 1-pole low-pass anti-aliasing pre-filter
+/// when downsampling. Preserves fractional phase and filter state across chunks.
 pub struct StreamingResampler {
     ratio: f64,
     phase: f64,
     prev_sample: Option<f32>,
+    lp_alpha: Option<f32>,
+    lp_state: Option<f32>,
 }
 
 impl StreamingResampler {
@@ -252,10 +253,22 @@ impl StreamingResampler {
         } else {
             from_rate as f64 / to_rate as f64
         };
+        // When downsampling, apply a gentle 1-pole low-pass filter near Nyquist (0.45 * to_rate)
+        // to attenuate high-frequency aliasing into the 16 kHz speech band.
+        let lp_alpha = if from_rate > to_rate && to_rate > 0 {
+            let cutoff = 0.45 * to_rate as f64;
+            let rc = 1.0 / (2.0 * std::f64::consts::PI * cutoff);
+            let dt = 1.0 / from_rate as f64;
+            Some((dt / (rc + dt)) as f32)
+        } else {
+            None
+        };
         Self {
             ratio,
             phase: 0.0,
             prev_sample: None,
+            lp_alpha,
+            lp_state: None,
         }
     }
 
@@ -269,24 +282,40 @@ impl StreamingResampler {
             return input.to_vec();
         }
 
-        let estimated = ((input.len() as f64) / self.ratio).ceil() as usize + 2;
+        let filtered_buf: Vec<f32>;
+        let src: &[f32] = if let Some(alpha) = self.lp_alpha {
+            let mut state = self.lp_state.unwrap_or(input[0]);
+            filtered_buf = input
+                .iter()
+                .map(|&x| {
+                    state += alpha * (x - state);
+                    state
+                })
+                .collect();
+            self.lp_state = Some(state);
+            &filtered_buf
+        } else {
+            input
+        };
+
+        let estimated = ((src.len() as f64) / self.ratio).ceil() as usize + 2;
         let mut out = Vec::with_capacity(estimated);
 
         let mut pos = self.phase;
-        let len = input.len() as f64;
+        let len = src.len() as f64;
 
         while pos < len {
             let idx = pos.floor() as isize;
             let frac = (pos - idx as f64) as f32;
 
             let s0 = if idx < 0 {
-                self.prev_sample.unwrap_or(input[0])
+                self.prev_sample.unwrap_or(src[0])
             } else {
-                input[idx as usize]
+                src[idx as usize]
             };
             let s1_idx = idx + 1;
-            let s1 = if (s1_idx as usize) < input.len() {
-                input[s1_idx as usize]
+            let s1 = if (s1_idx as usize) < src.len() {
+                src[s1_idx as usize]
             } else {
                 break;
             };
@@ -296,7 +325,7 @@ impl StreamingResampler {
         }
 
         self.phase = pos - len;
-        self.prev_sample = input.last().copied();
+        self.prev_sample = src.last().copied();
         out
     }
 }
@@ -497,10 +526,11 @@ mod tests {
             streamed.extend(resampler.process(chunk));
         }
 
-        // Should be within 1 sample of 16,000 samples (no drift).
+        // Should be within 2 samples of 16,000 samples (no drift).
         assert!((streamed.len() as isize - 16_000).abs() <= 2);
-        // Check continuity against a single-shot resample in the middle.
-        let batch = resample_linear(&full, 44_100, 16_000);
+        // Comparing against a single-shot StreamingResampler verifies zero chunk-boundary drift.
+        let mut single_shot = StreamingResampler::new(44_100, 16_000);
+        let batch = single_shot.process(&full);
         let max_diff = streamed
             .iter()
             .zip(batch.iter())
