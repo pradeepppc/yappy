@@ -15,7 +15,8 @@ from typing import Dict, Optional, Tuple
 
 DEFAULT_REPO = "pradeepppc/yappy"
 DEFAULT_VERSION = "0.1.0"
-_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_REPO_RE = re.compile(r"\A(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?\Z)[A-Za-z0-9_.-]+\Z")
+_VERSION_RE = re.compile(r"\Av?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?\Z")
 _MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
 
 
@@ -77,6 +78,8 @@ def download_binary(
     """Download and SHA-256-verify the prebuilt `yappy` binary from GitHub Releases."""
     if not _REPO_RE.match(repo):
         raise ValueError(f"invalid repository identifier: {repo!r}")
+    if not _VERSION_RE.match(version):
+        raise ValueError(f"invalid release version: {version!r}")
     info = resolve_target()
     if info is None:
         raise RuntimeError(
@@ -106,8 +109,12 @@ def download_binary(
     with tempfile.TemporaryDirectory() as tmp:
         archive_path = Path(tmp) / asset
         archive_path.write_bytes(archive_bytes)
-        tmp_bin = out_dir / f".{exe}.{os.getpid()}.tmp"
+        tmp_bin: Optional[Path] = None
         try:
+            with tempfile.NamedTemporaryFile(
+                dir=out_dir, prefix=f".{exe}.", suffix=".tmp", delete=False
+            ) as tmp_file:
+                tmp_bin = Path(tmp_file.name)
             if ext == "tar.gz":
                 with tarfile.open(archive_path, "r:gz") as tf:
                     member = tf.getmember(exe)
@@ -136,7 +143,7 @@ def download_binary(
                     tmp_bin.write_bytes(data)
             os.replace(tmp_bin, dest_bin)
         finally:
-            if tmp_bin.exists():
+            if tmp_bin is not None and tmp_bin.exists():
                 tmp_bin.unlink(missing_ok=True)
 
     return dest_bin

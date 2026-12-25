@@ -1,11 +1,13 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
-  copyFileSync,
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
+  openSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -15,7 +17,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const REPO_RE = /^(?!\.\.?\/)[A-Za-z0-9_.-]+\/(?!\.\.?$)[A-Za-z0-9_.-]+$/;
+const VERSION_RE = /^v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/;
 const REPO = process.env.YAPPY_REPO || "pradeepppc/yappy";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = join(HERE, "..");
@@ -90,6 +93,8 @@ async function fetchBuffer(url, maxBytes = MAX_ARCHIVE_BYTES) {
   return Buffer.concat(chunks, total);
 }
 
+class ChecksumError extends Error {}
+
 async function main() {
   if (process.env.YAPPY_SKIP_DOWNLOAD === "1" || process.env.YAPPY_BIN) {
     return;
@@ -109,19 +114,23 @@ async function main() {
   }
 
   const destBin = join(BIN_DIR, info.exe);
-  if (existsSync(destBin)) {
+  if (existsSync(destBin) && lstatSync(destBin).isFile()) {
     return;
   }
 
   const pkg = JSON.parse(readFileSync(join(PKG_ROOT, "package.json"), "utf8"));
   const rawVersion = process.env.YAPPY_VERSION || String(pkg.version);
+  if (!VERSION_RE.test(rawVersion)) {
+    console.warn(`[@yappy/node] Ignoring invalid YAPPY_VERSION value: ${rawVersion}`);
+    return;
+  }
   const tag = rawVersion.startsWith("v") ? rawVersion : `v${rawVersion}`;
   const asset = `yappy-${info.target}.${info.ext}`;
   const baseUrl = `https://github.com/${REPO}/releases/download/${tag}`;
 
-  const workDir = join(tmpdir(), `yappy-install-${process.pid}-${Date.now()}`);
+  const workDir = mkdtempSync(join(tmpdir(), "yappy-install-"));
   const extractDir = join(workDir, "extracted");
-  const stagedBin = join(BIN_DIR, `.${info.exe}.${process.pid}.tmp`);
+  let stagedBin = null;
   try {
     const sumsBuf = await fetchBuffer(`${baseUrl}/SHA256SUMS.txt`, 1024 * 1024);
     const sums = parseSha256Sums(sumsBuf.toString("utf8"));
@@ -133,7 +142,7 @@ async function main() {
     const archiveBuf = await fetchBuffer(`${baseUrl}/${asset}`);
     const actual = createHash("sha256").update(archiveBuf).digest("hex");
     if (actual !== expected) {
-      throw new Error(`SHA-256 mismatch for ${asset}: expected ${expected}, got ${actual}`);
+      throw new ChecksumError(`SHA-256 mismatch for ${asset}: expected ${expected}, got ${actual}`);
     }
 
     mkdirSync(extractDir, { recursive: true });
@@ -142,23 +151,29 @@ async function main() {
     writeFileSync(archivePath, archiveBuf);
 
     if (info.ext === "tar.gz") {
-      execFileSync("tar", ["-xzf", archivePath, "-C", extractDir, info.exe]);
+      execFileSync("tar", ["-xzf", archivePath, "-C", extractDir, "--", info.exe]);
     } else {
-      execFileSync(
-        "powershell",
-        [
-          "-NoProfile",
-          "-Command",
-          "Expand-Archive -Force -LiteralPath $env:YAPPY_ZIP -DestinationPath $env:YAPPY_DEST",
-        ],
-        {
-          env: {
-            ...process.env,
-            YAPPY_ZIP: archivePath,
-            YAPPY_DEST: extractDir,
-          },
+      const psScript = [
+        "Add-Type -AssemblyName System.IO.Compression.FileSystem;",
+        "$zip = [System.IO.Compression.ZipFile]::OpenRead($env:YAPPY_ZIP);",
+        "try {",
+        "  $entry = $zip.GetEntry($env:YAPPY_EXE);",
+        "  if (-not $entry) { throw 'missing executable in zip' }",
+        "  if ($entry.Length -gt [int64]$env:YAPPY_MAX) { throw 'executable exceeds size limit' }",
+        "  $dest = Join-Path $env:YAPPY_DEST $env:YAPPY_EXE;",
+        "  $in = $entry.Open(); $out = [System.IO.File]::Open($dest, [System.IO.FileMode]::CreateNew);",
+        "  try { $in.CopyTo($out) } finally { $out.Dispose(); $in.Dispose() }",
+        "} finally { $zip.Dispose() }",
+      ].join(" ");
+      execFileSync("powershell", ["-NoProfile", "-Command", psScript], {
+        env: {
+          ...process.env,
+          YAPPY_ZIP: archivePath,
+          YAPPY_DEST: extractDir,
+          YAPPY_EXE: info.exe,
+          YAPPY_MAX: String(MAX_ARCHIVE_BYTES),
         },
-      );
+      });
     }
 
     const extractedBin = join(extractDir, info.exe);
@@ -170,19 +185,33 @@ async function main() {
       throw new Error(`Extracted ${info.exe} exceeds size limit (${MAX_ARCHIVE_BYTES} bytes)`);
     }
 
-    copyFileSync(extractedBin, stagedBin);
+    const binBytes = readFileSync(extractedBin);
+    stagedBin = join(BIN_DIR, `.${info.exe}.${randomBytes(8).toString("hex")}.tmp`);
+    const fd = openSync(stagedBin, "wx", info.ext === "tar.gz" ? 0o755 : 0o644);
+    try {
+      writeFileSync(fd, binBytes);
+    } finally {
+      closeSync(fd);
+    }
     if (info.ext === "tar.gz") {
       chmodSync(stagedBin, 0o755);
     }
     renameSync(stagedBin, destBin);
   } catch (err) {
+    if (err instanceof ChecksumError) {
+      console.error(`[@yappy/node] ${err.message}`);
+      process.exitCode = 1;
+      return;
+    }
     // Do not fail `npm install` in offline/dev environments where no release tag exists yet.
     console.warn(
       `[@yappy/node] Could not download prebuilt binary (${err instanceof Error ? err.message : String(err)}). ` +
         `Build from source or set YAPPY_BIN.`,
     );
   } finally {
-    rmSync(stagedBin, { force: true });
+    if (stagedBin) {
+      rmSync(stagedBin, { force: true });
+    }
     rmSync(workDir, { recursive: true, force: true });
   }
 }

@@ -48,7 +48,8 @@ fn load_audio_16k_inner(path: &Path, max_samples: Option<usize>) -> Result<Vec<f
             Err(err @ Error::AudioTooLong { .. }) => return Err(err),
             Err(err @ Error::Audio(_))
                 if err.to_string().contains("unsupported WAV channel count")
-                    || err.to_string().contains("WAV file reports 0") =>
+                    || err.to_string().contains("WAV file reports 0")
+                    || err.to_string().contains("WAV file reports unsupported sample rate") =>
             {
                 return Err(err);
             }
@@ -102,6 +103,12 @@ fn load_with_symphonia_16k_inner(path: &Path, max_samples: Option<usize>) -> Res
     let mut resampler: Option<StreamingResampler> = None;
     let mut last_rate: Option<u32> = None;
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    const MAX_PACKETS: usize = 200_000;
+    const MAX_RESETS: usize = 64;
+    const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 1_000;
+    let mut packet_count: usize = 0;
+    let mut reset_count: usize = 0;
+    let mut consecutive_decode_errors: usize = 0;
 
     loop {
         let packet = match format.next_packet() {
@@ -110,6 +117,13 @@ fn load_with_symphonia_16k_inner(path: &Path, max_samples: Option<usize>) -> Res
                 break;
             }
             Err(SymphoniaError::ResetRequired) => {
+                reset_count += 1;
+                if reset_count > MAX_RESETS {
+                    return Err(Error::Audio(format!(
+                        "audio '{}' exceeded maximum decoder resets",
+                        path.display()
+                    )));
+                }
                 decoder.reset();
                 continue;
             }
@@ -121,13 +135,33 @@ fn load_with_symphonia_16k_inner(path: &Path, max_samples: Option<usize>) -> Res
             }
         };
 
+        packet_count += 1;
+        if packet_count > MAX_PACKETS {
+            return Err(Error::Audio(format!(
+                "audio '{}' exceeded maximum packet limit",
+                path.display()
+            )));
+        }
+
         if packet.track_id() != track_id {
             continue;
         }
 
         let decoded = match decoder.decode(&packet) {
-            Ok(d) => d,
-            Err(SymphoniaError::DecodeError(_)) => continue,
+            Ok(d) => {
+                consecutive_decode_errors = 0;
+                d
+            }
+            Err(SymphoniaError::DecodeError(_)) => {
+                consecutive_decode_errors += 1;
+                if consecutive_decode_errors > MAX_CONSECUTIVE_DECODE_ERRORS {
+                    return Err(Error::Audio(format!(
+                        "audio '{}' exceeded maximum consecutive decode errors",
+                        path.display()
+                    )));
+                }
+                continue;
+            }
             Err(e) => {
                 return Err(Error::Audio(format!(
                     "failed decoding audio '{}': {e}",
@@ -144,9 +178,9 @@ fn load_with_symphonia_16k_inner(path: &Path, max_samples: Option<usize>) -> Res
             )));
         }
         let rate = spec.rate;
-        if rate == 0 {
+        if !(1_000..=384_000).contains(&rate) {
             return Err(Error::Audio(format!(
-                "audio '{}' reported 0 Hz sample rate",
+                "audio '{}' reported unsupported sample rate: {rate} Hz",
                 path.display()
             )));
         }
@@ -205,8 +239,11 @@ fn load_wav_16k_inner(path: &Path, max_samples: Option<usize>) -> Result<Vec<f32
             spec.channels
         )));
     }
-    if spec.sample_rate == 0 {
-        return Err(Error::Audio("WAV file reports 0 Hz sample rate".into()));
+    if !(1_000..=384_000).contains(&spec.sample_rate) {
+        return Err(Error::Audio(format!(
+            "WAV file reports unsupported sample rate: {} Hz",
+            spec.sample_rate
+        )));
     }
 
     if let Some(cap) = max_samples {

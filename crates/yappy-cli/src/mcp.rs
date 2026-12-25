@@ -73,7 +73,7 @@ enum StdinMsg {
 /// Run a stdio JSON-RPC 2.0 MCP server exposing `listen` and `transcribe_file`.
 pub fn run_stdio(cfg: McpConfig, interrupted: Arc<AtomicBool>) -> Result<()> {
     let mut state = McpState::new(cfg);
-    let (tx, rx) = mpsc::channel::<StdinMsg>();
+    let (tx, rx) = mpsc::sync_channel::<StdinMsg>(16);
 
     // Read stdin on a dedicated thread with bounded line length so Ctrl+C wakes the main loop cleanly.
     std::thread::spawn(move || {

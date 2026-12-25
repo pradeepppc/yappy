@@ -16,7 +16,7 @@ sudo mkdir -p /usr/local/bin && sudo mv yappy /usr/local/bin/yappy
 
 **Linux (x86_64 or ARM64):**
 ```bash
-# x86_64 (glibc 2.35+)
+# x86_64 (glibc 2.39+)
 curl -fsSL https://github.com/pradeepppc/yappy/releases/latest/download/yappy-x86_64-unknown-linux-gnu.tar.gz | tar -xz
 # or ARM64 (glibc 2.39+): yappy-aarch64-unknown-linux-gnu.tar.gz
 sudo mkdir -p /usr/local/bin && sudo mv yappy /usr/local/bin/yappy
