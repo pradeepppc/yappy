@@ -20,22 +20,46 @@ use crate::{Error, Result, TARGET_SAMPLE_RATE};
 /// Load any supported audio or video file (WAV, MP3, OGG Vorbis, FLAC, M4A/MP4 AAC),
 /// mix down to mono, and resample to 16 kHz `f32` PCM.
 pub fn load_audio_16k(path: impl AsRef<Path>) -> Result<Vec<f32>> {
-    let path = path.as_ref();
+    load_audio_16k_inner(path.as_ref(), None)
+}
+
+/// Load any supported audio or video file, enforcing a hard upper bound on the
+/// decoded 16 kHz sample count to prevent memory/CPU exhaustion from compressed
+/// audio bombs (e.g., tiny FLAC/OGG/M4A files expanding to hours of silence).
+pub fn load_audio_16k_bounded(path: impl AsRef<Path>, max_samples: usize) -> Result<Vec<f32>> {
+    load_audio_16k_inner(path.as_ref(), Some(max_samples))
+}
+
+fn audio_too_long_err(max_samples: usize) -> Error {
+    Error::AudioTooLong {
+        max_seconds: (max_samples / TARGET_SAMPLE_RATE as usize).max(1),
+    }
+}
+
+fn load_audio_16k_inner(path: &Path, max_samples: Option<usize>) -> Result<Vec<f32>> {
     let is_wav = path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
 
     if is_wav {
-        if let Ok(samples) = load_wav_16k(path) {
-            return Ok(samples);
+        match load_wav_16k_inner(path, max_samples) {
+            Ok(samples) => return Ok(samples),
+            Err(err @ Error::AudioTooLong { .. }) => return Err(err),
+            Err(err @ Error::Audio(_))
+                if err.to_string().contains("unsupported WAV channel count")
+                    || err.to_string().contains("WAV file reports 0") =>
+            {
+                return Err(err);
+            }
+            Err(_) => {}
         }
     }
 
-    load_with_symphonia_16k(path)
+    load_with_symphonia_16k_inner(path, max_samples)
 }
 
-fn load_with_symphonia_16k(path: &Path) -> Result<Vec<f32>> {
+fn load_with_symphonia_16k_inner(path: &Path, max_samples: Option<usize>) -> Result<Vec<f32>> {
     let file = File::open(path)
         .map_err(|e| Error::Audio(format!("failed to open audio '{}': {e}", path.display())))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -55,6 +79,19 @@ fn load_with_symphonia_16k(path: &Path) -> Result<Vec<f32>> {
         .iter()
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or_else(|| Error::Audio(format!("no decodable audio track in '{}'", path.display())))?;
+
+    if let (Some(cap), Some(n_frames), Some(rate)) = (
+        max_samples,
+        track.codec_params.n_frames,
+        track.codec_params.sample_rate,
+    ) {
+        if rate > 0 {
+            let est_16k = ((n_frames as u128) * (TARGET_SAMPLE_RATE as u128)) / (rate as u128);
+            if est_16k > cap as u128 {
+                return Err(audio_too_long_err(cap));
+            }
+        }
+    }
 
     let track_id = track.id;
     let mut decoder = symphonia::default::get_codecs()
@@ -101,6 +138,11 @@ fn load_with_symphonia_16k(path: &Path) -> Result<Vec<f32>> {
 
         let spec = *decoded.spec();
         let channels = spec.channels.count().max(1);
+        if channels > 64 {
+            return Err(Error::Audio(format!(
+                "unsupported audio channel count: {channels}"
+            )));
+        }
         let rate = spec.rate;
         if rate == 0 {
             return Err(Error::Audio(format!(
@@ -121,12 +163,23 @@ fn load_with_symphonia_16k(path: &Path) -> Result<Vec<f32>> {
             .map(|&v| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 })
             .collect();
         let mono = downmix_to_mono(&sanitized, channels);
+        if let Some(cap) = max_samples {
+            let est = ((mono.len() as u128) * (TARGET_SAMPLE_RATE as u128)) / (rate as u128);
+            if (out_16k.len() as u128).saturating_add(est) > cap as u128 {
+                return Err(audio_too_long_err(cap));
+            }
+        }
         if last_rate != Some(rate) {
             resampler = Some(StreamingResampler::new(rate, TARGET_SAMPLE_RATE));
             last_rate = Some(rate);
         }
         if let Some(rs) = resampler.as_mut() {
             out_16k.extend(rs.process(&mono));
+            if let Some(cap) = max_samples {
+                if out_16k.len() > cap {
+                    return Err(audio_too_long_err(cap));
+                }
+            }
         }
     }
 
@@ -135,7 +188,10 @@ fn load_with_symphonia_16k(path: &Path) -> Result<Vec<f32>> {
 
 /// Load a WAV file from disk, mix down to mono, and resample to 16 kHz `f32` PCM.
 pub fn load_wav_16k(path: impl AsRef<Path>) -> Result<Vec<f32>> {
-    let path = path.as_ref();
+    load_wav_16k_inner(path.as_ref(), None)
+}
+
+fn load_wav_16k_inner(path: &Path, max_samples: Option<usize>) -> Result<Vec<f32>> {
     let mut reader = hound::WavReader::open(path)
         .map_err(|e| Error::Audio(format!("failed to open WAV '{}': {e}", path.display())))?;
     let spec = reader.spec();
@@ -143,59 +199,107 @@ pub fn load_wav_16k(path: impl AsRef<Path>) -> Result<Vec<f32>> {
     if spec.channels == 0 {
         return Err(Error::Audio("WAV file reports 0 channels".into()));
     }
+    if spec.channels > 64 {
+        return Err(Error::Audio(format!(
+            "unsupported WAV channel count: {}",
+            spec.channels
+        )));
+    }
     if spec.sample_rate == 0 {
         return Err(Error::Audio("WAV file reports 0 Hz sample rate".into()));
     }
 
-    let interleaved: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
-        (hound::SampleFormat::Float, 32) => reader
-            .samples::<f32>()
-            .map(|s| {
-                s.map(|v| {
-                    if v.is_finite() {
-                        v.clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    }
-                })
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| Error::Audio(format!("failed reading f32 samples: {e}")))?,
-        (hound::SampleFormat::Int, 8) => reader
-            .samples::<i8>()
-            .map(|s| s.map(|v| (v as f32 / 128.0).clamp(-1.0, 1.0)))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| Error::Audio(format!("failed reading i8 samples: {e}")))?,
-        (hound::SampleFormat::Int, 16) => reader
-            .samples::<i16>()
-            .map(|s| s.map(|v| (v as f32 / 32768.0).clamp(-1.0, 1.0)))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| Error::Audio(format!("failed reading i16 samples: {e}")))?,
+    if let Some(cap) = max_samples {
+        let est_16k =
+            ((reader.duration() as u128) * (TARGET_SAMPLE_RATE as u128)) / (spec.sample_rate as u128);
+        if est_16k > cap as u128 {
+            return Err(audio_too_long_err(cap));
+        }
+    }
+
+    let channels = spec.channels as usize;
+    let chunk_frames = (4096 / channels).max(1);
+    let chunk_samples = chunk_frames * channels;
+    let mut out_16k = Vec::new();
+    let mut resampler = StreamingResampler::new(spec.sample_rate, TARGET_SAMPLE_RATE);
+
+    let mut process_chunk = |buf: &mut Vec<f32>| -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mono = downmix_to_mono(buf, channels);
+        buf.clear();
+        if spec.sample_rate == TARGET_SAMPLE_RATE {
+            out_16k.extend(mono);
+        } else {
+            out_16k.extend(resampler.process(&mono));
+        }
+        if let Some(cap) = max_samples {
+            if out_16k.len() > cap {
+                return Err(audio_too_long_err(cap));
+            }
+        }
+        Ok(())
+    };
+
+    let mut chunk = Vec::with_capacity(chunk_samples);
+    match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Float, 32) => {
+            for s in reader.samples::<f32>() {
+                let v = s.map_err(|e| Error::Audio(format!("failed reading f32 samples: {e}")))?;
+                chunk.push(if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 });
+                if chunk.len() >= chunk_samples {
+                    process_chunk(&mut chunk)?;
+                }
+            }
+        }
+        (hound::SampleFormat::Int, 8) => {
+            for s in reader.samples::<i8>() {
+                let v = s.map_err(|e| Error::Audio(format!("failed reading i8 samples: {e}")))?;
+                chunk.push((v as f32 / 128.0).clamp(-1.0, 1.0));
+                if chunk.len() >= chunk_samples {
+                    process_chunk(&mut chunk)?;
+                }
+            }
+        }
+        (hound::SampleFormat::Int, 16) => {
+            for s in reader.samples::<i16>() {
+                let v = s.map_err(|e| Error::Audio(format!("failed reading i16 samples: {e}")))?;
+                chunk.push((v as f32 / 32768.0).clamp(-1.0, 1.0));
+                if chunk.len() >= chunk_samples {
+                    process_chunk(&mut chunk)?;
+                }
+            }
+        }
         (hound::SampleFormat::Int, 24) => {
             let scale = (1u32 << 23) as f32;
-            reader
-                .samples::<i32>()
-                .map(|s| s.map(|v| (v as f32 / scale).clamp(-1.0, 1.0)))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| Error::Audio(format!("failed reading i24 samples: {e}")))?
+            for s in reader.samples::<i32>() {
+                let v = s.map_err(|e| Error::Audio(format!("failed reading i24 samples: {e}")))?;
+                chunk.push((v as f32 / scale).clamp(-1.0, 1.0));
+                if chunk.len() >= chunk_samples {
+                    process_chunk(&mut chunk)?;
+                }
+            }
         }
         (hound::SampleFormat::Int, 32) => {
             let scale = (1u64 << 31) as f32;
-            reader
-                .samples::<i32>()
-                .map(|s| s.map(|v| (v as f32 / scale).clamp(-1.0, 1.0)))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| Error::Audio(format!("failed reading i32 samples: {e}")))?
+            for s in reader.samples::<i32>() {
+                let v = s.map_err(|e| Error::Audio(format!("failed reading i32 samples: {e}")))?;
+                chunk.push((v as f32 / scale).clamp(-1.0, 1.0));
+                if chunk.len() >= chunk_samples {
+                    process_chunk(&mut chunk)?;
+                }
+            }
         }
         (fmt, bits) => {
             return Err(Error::Audio(format!(
                 "unsupported WAV format: {fmt:?} {bits}-bit"
             )));
         }
-    };
+    }
+    process_chunk(&mut chunk)?;
 
-    let mono = downmix_to_mono(&interleaved, spec.channels as usize);
-    Ok(resample_linear(&mono, spec.sample_rate, TARGET_SAMPLE_RATE))
+    Ok(out_16k)
 }
 
 /// Mix interleaved multi-channel audio down to mono by averaging channels.
@@ -598,5 +702,43 @@ mod tests {
         w8.finalize().unwrap();
         let out8 = load_wav_16k(&i8_path).unwrap();
         assert!((out8[0] - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn load_audio_16k_bounded_rejects_oversized_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav_path = dir.path().join("long.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&wav_path, spec).unwrap();
+        for _ in 0..32_000 {
+            w.write_sample(0i16).unwrap();
+        }
+        w.finalize().unwrap();
+
+        assert!(load_audio_16k_bounded(&wav_path, 32_000).is_ok());
+        let err = load_audio_16k_bounded(&wav_path, 16_000).unwrap_err();
+        assert!(matches!(err, Error::AudioTooLong { max_seconds: 1 }));
+    }
+
+    #[test]
+    fn load_audio_rejects_absurd_wav_channel_count_without_oom() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav_path = dir.path().join("many_channels.wav");
+        let spec = hound::WavSpec {
+            channels: 1024,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let writer = hound::WavWriter::create(&wav_path, spec).unwrap();
+        writer.finalize().unwrap();
+
+        let err = load_audio_16k_bounded(&wav_path, 16_000).unwrap_err();
+        assert!(matches!(err, Error::Audio(_)), "unexpected err: {err:?}");
     }
 }

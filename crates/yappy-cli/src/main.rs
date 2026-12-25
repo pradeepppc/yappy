@@ -1,4 +1,5 @@
 mod mcp;
+mod serve;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -105,11 +106,11 @@ struct Cli {
     fail_empty: bool,
 
     /// Trailing silence (ms) before ending an utterance in VAD mode
-    #[arg(long, default_value_t = 700)]
+    #[arg(long, default_value_t = 700, global = true)]
     silence_ms: u64,
 
     /// Silero VAD speech probability threshold (0.0 - 1.0)
-    #[arg(long, default_value_t = 0.5, value_parser = parse_vad_threshold)]
+    #[arg(long, default_value_t = 0.5, value_parser = parse_vad_threshold, global = true)]
     vad_threshold: f32,
 
     /// Strip spoken fillers ("um", "uh", "er", "erm", "hmm", "ah") from transcripts
@@ -145,6 +146,18 @@ enum Commands {
     },
     /// Run a stdio MCP (Model Context Protocol) server exposing `listen` and `transcribe_file`
     Mcp,
+    /// Run a warm local HTTP server (`GET /health`, `POST /transcribe`) keeping the model loaded in RAM
+    Serve {
+        /// Bind address (default: 127.0.0.1)
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Port to listen on (0 picks an available port)
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+        /// Allow binding to a non-loopback address (unauthenticated plaintext HTTP)
+        #[arg(long)]
+        allow_remote: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -212,6 +225,33 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
             let vocab = load_vocab(&cli)?;
             return mcp::run_stdio(
                 mcp::McpConfig {
+                    model: cli.model.into(),
+                    offline: cli.offline,
+                    threads,
+                    silence_ms: cli.silence_ms,
+                    vad_threshold: cli.vad_threshold,
+                    clean: cli.clean,
+                    vocab,
+                },
+                interrupted,
+            );
+        }
+        Some(Commands::Serve {
+            host,
+            port,
+            allow_remote,
+        }) => {
+            if cli.json || cli.srt || cli.fail_empty {
+                eprintln!(
+                    "yappy: warning: --json, --srt, and --fail-empty are ignored by `yappy serve` (use ?srt=1 or ?segments=1 query parameters)"
+                );
+            }
+            let vocab = load_vocab(&cli)?;
+            return serve::run_server(
+                serve::ServeConfig {
+                    host: host.clone(),
+                    port: *port,
+                    allow_remote: *allow_remote,
                     model: cli.model.into(),
                     offline: cli.offline,
                     threads,

@@ -38,6 +38,9 @@ pub enum Error {
     #[error("audio error: {0}")]
     Audio(String),
 
+    #[error("audio exceeds maximum allowed duration of {max_seconds}s")]
+    AudioTooLong { max_seconds: usize },
+
     #[error("model error: {0}")]
     Model(String),
 

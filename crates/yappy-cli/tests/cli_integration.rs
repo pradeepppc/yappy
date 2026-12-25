@@ -76,6 +76,29 @@ fn offline_file_and_download_fail_cleanly_when_model_missing() {
         .output()
         .unwrap();
     assert_eq!(dl.status.code(), Some(1));
+
+    // Also verify `yappy serve --offline` accepts global VAD flags in subcommand position
+    // and exits cleanly with code 1 when the model cache is empty.
+    let srv = Command::new(yappy_bin())
+        .args([
+            "serve",
+            "--port",
+            "0",
+            "--offline",
+            "--silence-ms",
+            "500",
+            "--vad-threshold",
+            "0.6",
+        ])
+        .env("YAPPY_CACHE_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(srv.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&srv.stderr).contains("offline mode"),
+        "stderr was: {}",
+        String::from_utf8_lossy(&srv.stderr)
+    );
 }
 
 #[test]
