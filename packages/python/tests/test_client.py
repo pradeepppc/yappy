@@ -75,13 +75,15 @@ print(json.dumps({"text": "ok", "start_ms": 0, "end_ms": 500, "model": "moonshin
 
     def test_install_target_resolution_and_checksum_parsing(self) -> None:
         self.assertEqual(resolve_target("darwin", "arm64"), ("aarch64-apple-darwin", "tar.gz", "yappy"))
+        self.assertIsNone(resolve_target("darwin", "x86_64"))
         self.assertEqual(resolve_target("linux", "x86_64"), ("x86_64-unknown-linux-gnu", "tar.gz", "yappy"))
+        self.assertEqual(resolve_target("linux", "aarch64"), ("aarch64-unknown-linux-gnu", "tar.gz", "yappy"))
         self.assertEqual(resolve_target("win32", "AMD64"), ("x86_64-pc-windows-msvc", "zip", "yappy.exe"))
         self.assertIsNone(resolve_target("freebsd", "riscv64"))
 
-        digest = "b" * 64
-        parsed = parse_sha256_sums(f"{digest}  yappy-x86_64-unknown-linux-gnu.tar.gz\n")
-        self.assertEqual(parsed["yappy-x86_64-unknown-linux-gnu.tar.gz"], digest)
+        digest = "B" * 64
+        parsed = parse_sha256_sums(f"{digest} *yappy-x86_64-unknown-linux-gnu.tar.gz\n")
+        self.assertEqual(parsed["yappy-x86_64-unknown-linux-gnu.tar.gz"], digest.lower())
 
 
 if __name__ == "__main__":

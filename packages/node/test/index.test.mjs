@@ -113,8 +113,14 @@ test("install script resolves targets and parses SHA256SUMS", () => {
     ext: "tar.gz",
     exe: "yappy",
   });
+  assert.equal(resolveTarget("darwin", "x64"), null);
   assert.deepEqual(resolveTarget("linux", "x64"), {
     target: "x86_64-unknown-linux-gnu",
+    ext: "tar.gz",
+    exe: "yappy",
+  });
+  assert.deepEqual(resolveTarget("linux", "arm64"), {
+    target: "aarch64-unknown-linux-gnu",
     ext: "tar.gz",
     exe: "yappy",
   });
@@ -125,7 +131,7 @@ test("install script resolves targets and parses SHA256SUMS", () => {
   });
   assert.equal(resolveTarget("freebsd", "arm64"), null);
 
-  const hash = "a".repeat(64);
-  const sums = parseSha256Sums(`${hash}  yappy-aarch64-apple-darwin.tar.gz\n`);
-  assert.equal(sums.get("yappy-aarch64-apple-darwin.tar.gz"), hash);
+  const hash = "A".repeat(64);
+  const sums = parseSha256Sums(`${hash} *yappy-aarch64-apple-darwin.tar.gz\n`);
+  assert.equal(sums.get("yappy-aarch64-apple-darwin.tar.gz"), hash.toLowerCase());
 });

@@ -30,7 +30,7 @@ def resolve_binary(binary_path: Optional[str] = None) -> str:
     if env_bin:
         return env_bin
 
-    exe = "yappy.exe" if sys.platform == "win32" else "yappy"
+    exe = "yappy.exe" if sys.platform in ("win32", "cygwin") else "yappy"
     bundled = Path(__file__).resolve().parent / "bin" / exe
     if bundled.is_file():
         return str(bundled)

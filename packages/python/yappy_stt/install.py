@@ -5,7 +5,6 @@ import hashlib
 import os
 import platform
 import re
-import stat
 import sys
 import tarfile
 import tempfile
@@ -16,6 +15,7 @@ from typing import Dict, Optional, Tuple
 
 DEFAULT_REPO = "pradeepppc/yappy"
 DEFAULT_VERSION = "0.1.0"
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
 
 
@@ -31,6 +31,8 @@ def resolve_target(
         return ("aarch64-apple-darwin", "tar.gz", "yappy")
     if plat.startswith("linux") and arch in ("x86_64", "amd64"):
         return ("x86_64-unknown-linux-gnu", "tar.gz", "yappy")
+    if plat.startswith("linux") and arch in ("aarch64", "arm64"):
+        return ("aarch64-unknown-linux-gnu", "tar.gz", "yappy")
     if plat in ("win32", "cygwin") and arch in ("amd64", "x86_64"):
         return ("x86_64-pc-windows-msvc", "zip", "yappy.exe")
     return None
@@ -50,6 +52,9 @@ def parse_sha256_sums(text: str) -> Dict[str, str]:
 
 def _fetch_bytes(url: str, max_bytes: int = _MAX_ARCHIVE_BYTES) -> bytes:
     with urllib.request.urlopen(url, timeout=60) as resp:  # noqa: S310 (HTTPS GitHub Releases)
+        final_url = resp.geturl()
+        if not final_url.startswith("https://"):
+            raise RuntimeError(f"refusing non-HTTPS redirect target: {final_url}")
         chunks = []
         total = 0
         while True:
@@ -70,6 +75,8 @@ def download_binary(
     dest_dir: Optional[Path] = None,
 ) -> Path:
     """Download and SHA-256-verify the prebuilt `yappy` binary from GitHub Releases."""
+    if not _REPO_RE.match(repo):
+        raise ValueError(f"invalid repository identifier: {repo!r}")
     info = resolve_target()
     if info is None:
         raise RuntimeError(
@@ -115,13 +122,18 @@ def download_binary(
                     if len(data) > _MAX_ARCHIVE_BYTES:
                         raise RuntimeError(f"extracted '{exe}' exceeds size limit ({_MAX_ARCHIVE_BYTES} bytes)")
                     tmp_bin.write_bytes(data)
-                tmp_bin.chmod(tmp_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                mode = tmp_bin.stat().st_mode
+                tmp_bin.chmod(mode | ((mode & 0o444) >> 2))
             else:
                 with zipfile.ZipFile(archive_path, "r") as zf:
                     zinfo = zf.getinfo(exe)
-                    if zinfo.file_size > _MAX_ARCHIVE_BYTES:
+                    if zinfo.is_dir():
+                        raise RuntimeError(f"archive entry '{exe}' is a directory")
+                    with zf.open(zinfo, "r") as member_file:
+                        data = member_file.read(_MAX_ARCHIVE_BYTES + 1)
+                    if len(data) > _MAX_ARCHIVE_BYTES:
                         raise RuntimeError(f"extracted '{exe}' exceeds size limit ({_MAX_ARCHIVE_BYTES} bytes)")
-                    tmp_bin.write_bytes(zf.read(exe))
+                    tmp_bin.write_bytes(data)
             os.replace(tmp_bin, dest_bin)
         finally:
             if tmp_bin.exists():

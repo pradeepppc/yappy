@@ -4,6 +4,7 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -14,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const REPO = process.env.YAPPY_REPO || "pradeepppc/yappy";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = join(HERE, "..");
@@ -27,6 +29,9 @@ export function resolveTarget(platform = process.platform, arch = process.arch) 
   }
   if (platform === "linux" && arch === "x64") {
     return { target: "x86_64-unknown-linux-gnu", ext: "tar.gz", exe: "yappy" };
+  }
+  if (platform === "linux" && arch === "arm64") {
+    return { target: "aarch64-unknown-linux-gnu", ext: "tar.gz", exe: "yappy" };
   }
   if (platform === "win32" && arch === "x64") {
     return { target: "x86_64-pc-windows-msvc", ext: "zip", exe: "yappy.exe" };
@@ -55,19 +60,43 @@ async function fetchBuffer(url, maxBytes = MAX_ARCHIVE_BYTES) {
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} fetching ${url}`);
   }
+  if (res.url && !res.url.startsWith("https://")) {
+    throw new Error(`Refusing non-HTTPS redirect target: ${res.url}`);
+  }
   const contentLen = Number(res.headers.get("content-length") || 0);
   if (contentLen > maxBytes) {
     throw new Error(`Response exceeded max size (${maxBytes} bytes): ${url}`);
   }
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.byteLength > maxBytes) {
-    throw new Error(`Response exceeded max size (${maxBytes} bytes): ${url}`);
+  if (!res.body) {
+    return Buffer.alloc(0);
   }
-  return buf;
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error(`Response exceeded max size (${maxBytes} bytes): ${url}`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
 }
 
 async function main() {
   if (process.env.YAPPY_SKIP_DOWNLOAD === "1" || process.env.YAPPY_BIN) {
+    return;
+  }
+
+  if (!REPO_RE.test(REPO)) {
+    console.warn(`[@yappy/node] Ignoring invalid YAPPY_REPO value: ${REPO}`);
     return;
   }
 
@@ -85,12 +114,14 @@ async function main() {
   }
 
   const pkg = JSON.parse(readFileSync(join(PKG_ROOT, "package.json"), "utf8"));
-  const tag = process.env.YAPPY_VERSION || `v${pkg.version}`;
+  const rawVersion = process.env.YAPPY_VERSION || String(pkg.version);
+  const tag = rawVersion.startsWith("v") ? rawVersion : `v${rawVersion}`;
   const asset = `yappy-${info.target}.${info.ext}`;
   const baseUrl = `https://github.com/${REPO}/releases/download/${tag}`;
 
   const workDir = join(tmpdir(), `yappy-install-${process.pid}-${Date.now()}`);
   const extractDir = join(workDir, "extracted");
+  const stagedBin = join(BIN_DIR, `.${info.exe}.${process.pid}.tmp`);
   try {
     const sumsBuf = await fetchBuffer(`${baseUrl}/SHA256SUMS.txt`, 1024 * 1024);
     const sums = parseSha256Sums(sumsBuf.toString("utf8"));
@@ -131,7 +162,14 @@ async function main() {
     }
 
     const extractedBin = join(extractDir, info.exe);
-    const stagedBin = join(BIN_DIR, `.${info.exe}.${process.pid}.tmp`);
+    const stat = lstatSync(extractedBin);
+    if (!stat.isFile()) {
+      throw new Error(`Extracted ${info.exe} is not a regular file`);
+    }
+    if (stat.size > MAX_ARCHIVE_BYTES) {
+      throw new Error(`Extracted ${info.exe} exceeds size limit (${MAX_ARCHIVE_BYTES} bytes)`);
+    }
+
     copyFileSync(extractedBin, stagedBin);
     if (info.ext === "tar.gz") {
       chmodSync(stagedBin, 0o755);
@@ -144,6 +182,7 @@ async function main() {
         `Build from source or set YAPPY_BIN.`,
     );
   } finally {
+    rmSync(stagedBin, { force: true });
     rmSync(workDir, { recursive: true, force: true });
   }
 }
