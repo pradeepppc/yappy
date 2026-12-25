@@ -6,14 +6,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use yappy_core::audio::{load_wav_16k, CaptureEvent, MicCapture};
+use yappy_core::audio::{load_audio_16k, CaptureEvent, MicCapture};
 use yappy_core::models::{
     cache_dir, ensure_moonshine_model, ensure_silero_vad, is_model_cached,
 };
 use yappy_core::moonshine::MoonshineTranscriber;
-use yappy_core::vad::{EndpointConfig, EndpointDetector, SileroVad};
+use yappy_core::vad::{segment_audio, EndpointConfig, EndpointDetector, SileroVad};
 use yappy_core::{
-    Error, ModelKind, Result, StreamEvent, TranscriptSegment, Transcriber, TARGET_SAMPLE_RATE,
+    format_srt, format_srt_cue, Error, ModelKind, Result, StreamEvent, TranscriptSegment,
+    Transcriber, TARGET_SAMPLE_RATE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -81,8 +82,12 @@ struct Cli {
     max_seconds: usize,
 
     /// Emit JSONL objects with timestamps and inference timing
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "srt")]
     json: bool,
+
+    /// Emit SubRip (.srt) subtitle cues with timestamps
+    #[arg(long, global = true, conflicts_with = "json")]
+    srt: bool,
 
     /// Model size to use
     #[arg(long, value_enum, default_value_t = CliModel::Tiny, env = "YAPPY_MODEL", global = true)]
@@ -114,10 +119,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Transcribe a local WAV audio file
+    /// Transcribe a local audio file (WAV, MP3, OGG, FLAC)
     File {
-        /// Path to a WAV file (any sample rate or channel count)
+        /// Path to an audio file (any sample rate or channel count)
         path: PathBuf,
+        /// Split the file into per-utterance VAD segments with individual timestamps
+        #[arg(long)]
+        segments: bool,
     },
     /// Inspect or pre-download cached models
     Models {
@@ -179,14 +187,57 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
         Some(Commands::Models { action }) => {
             return run_models_command(action, cli.model, cli.offline);
         }
-        Some(Commands::File { path }) => {
+        Some(Commands::File { path, segments }) => {
             let kind: ModelKind = cli.model.into();
             let paths = ensure_moonshine_model(kind, cli.offline)?;
             let mut transcriber = MoonshineTranscriber::load(kind, &paths, threads)?;
+            let samples = load_audio_16k(path)?;
 
-            let samples = load_wav_16k(path)?;
+            if *segments || cli.srt {
+                let vad_path = ensure_silero_vad(cli.offline)?;
+                let vad = SileroVad::from_file(&vad_path)?;
+                let ep_config = EndpointConfig {
+                    threshold: cli.vad_threshold,
+                    silence_ms: cli.silence_ms,
+                    ..EndpointConfig::default()
+                };
+                let speech_segs = segment_audio(&samples, vad, ep_config)?;
+                let mut results = Vec::new();
+                for s in speech_segs {
+                    let start = Instant::now();
+                    let text = transcriber.transcribe(&s.samples)?;
+                    let inference_ms = start.elapsed().as_millis() as u64;
+                    if !text.is_empty() {
+                        results.push(TranscriptSegment {
+                            text,
+                            start_ms: s.start_ms,
+                            end_ms: s.end_ms,
+                            model: transcriber.model_name().to_string(),
+                            inference_ms,
+                        });
+                    }
+                }
+
+                if results.is_empty() {
+                    if cli.fail_empty {
+                        return Err(Error::Audio("no speech detected".into()));
+                    }
+                    return Ok(());
+                }
+
+                if cli.srt {
+                    let mut stdout = io::stdout().lock();
+                    write!(stdout, "{}", format_srt(&results))?;
+                    stdout.flush()?;
+                } else {
+                    for seg in &results {
+                        emit_segment(seg, cli.json)?;
+                    }
+                }
+                return Ok(());
+            }
+
             let duration_ms = ((samples.len() as u64) * 1000) / TARGET_SAMPLE_RATE as u64;
-
             let start = Instant::now();
             let text = transcriber.transcribe(&samples)?;
             let inference_ms = start.elapsed().as_millis() as u64;
@@ -241,6 +292,7 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
     }
 
     let mut emitted_any = false;
+    let mut srt_index = 1usize;
     let partial_interval = Duration::from_millis(cli.partial_ms as u64);
     let mut last_partial_at = Instant::now();
     let mut last_partial_text = String::new();
@@ -276,7 +328,7 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
                             model: t.model_name().to_string(),
                             inference_ms,
                         };
-                        emit_final(&out, cli.json, cli.live)?;
+                        emit_final(&out, cli.json, cli.srt, cli.live, &mut srt_index)?;
                         emitted_any = true;
                         if !cli.stream {
                             drop(mic);
@@ -345,7 +397,7 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
                 model: t.model_name().to_string(),
                 inference_ms,
             };
-            emit_final(&out, cli.json, cli.live)?;
+            emit_final(&out, cli.json, cli.srt, cli.live, &mut srt_index)?;
             emitted_any = true;
         }
     }
@@ -464,7 +516,8 @@ fn run_manual_capture(
         model: transcriber.model_name().to_string(),
         inference_ms,
     };
-    emit_segment(&seg, cli.json)?;
+    let mut srt_idx = 1usize;
+    emit_final(&seg, cli.json, cli.srt, false, &mut srt_idx)?;
     Ok(())
 }
 
@@ -523,8 +576,22 @@ fn emit_event(ev: &StreamEvent) -> Result<()> {
     Ok(())
 }
 
-fn emit_final(seg: &TranscriptSegment, as_json: bool, live: bool) -> Result<()> {
-    if as_json && live {
+fn emit_final(
+    seg: &TranscriptSegment,
+    as_json: bool,
+    as_srt: bool,
+    live: bool,
+    srt_index: &mut usize,
+) -> Result<()> {
+    if as_srt {
+        if !seg.text.trim().is_empty() {
+            let mut stdout = io::stdout().lock();
+            write!(stdout, "{}", format_srt_cue(*srt_index, seg))?;
+            stdout.flush()?;
+            *srt_index += 1;
+        }
+        Ok(())
+    } else if as_json && live {
         emit_event(&StreamEvent::Final(seg.clone()))
     } else {
         emit_segment(seg, as_json)
@@ -590,6 +657,15 @@ mod tests {
         assert!(Cli::try_parse_from(["yappy", "--vad-threshold", "NaN"]).is_err());
         assert!(Cli::try_parse_from(["yappy", "--threads", "0"]).is_err());
         assert!(Cli::try_parse_from(["yappy", "--manual", "--stream"]).is_err());
+        assert!(Cli::try_parse_from(["yappy", "--json", "--srt"]).is_err());
+
+        let srt_cli = Cli::try_parse_from(["yappy", "file", "podcast.mp3", "--segments", "--srt"])
+            .expect("should parse file --segments --srt");
+        assert!(srt_cli.srt);
+        assert!(matches!(
+            srt_cli.command,
+            Some(Commands::File { segments: true, .. })
+        ));
     }
 
     #[test]

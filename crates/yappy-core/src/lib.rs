@@ -122,6 +122,40 @@ pub enum StreamEvent {
     Final(TranscriptSegment),
 }
 
+/// Format a millisecond timestamp as an SRT cue timestamp (`HH:MM:SS,mmm`).
+pub fn format_srt_timestamp(ms: u64) -> String {
+    let hours = ms / 3_600_000;
+    let minutes = (ms % 3_600_000) / 60_000;
+    let seconds = (ms % 60_000) / 1_000;
+    let millis = ms % 1_000;
+    format!("{hours:02}:{minutes:02}:{seconds:02},{millis:03}")
+}
+
+/// Format a single 1-indexed SRT cue block.
+pub fn format_srt_cue(index: usize, seg: &TranscriptSegment) -> String {
+    let end_ms = seg.end_ms.max(seg.start_ms.saturating_add(1));
+    format!(
+        "{index}\n{} --> {}\n{}\n\n",
+        format_srt_timestamp(seg.start_ms),
+        format_srt_timestamp(end_ms),
+        seg.text.trim()
+    )
+}
+
+/// Format a slice of transcript segments as a standard SubRip (`.srt`) document.
+pub fn format_srt(segments: &[TranscriptSegment]) -> String {
+    let mut out = String::new();
+    let mut idx = 1usize;
+    for seg in segments {
+        if seg.text.trim().is_empty() {
+            continue;
+        }
+        out.push_str(&format_srt_cue(idx, seg));
+        idx += 1;
+    }
+    out
+}
+
 /// Core speech-to-text backend abstraction.
 ///
 /// Keeping inference behind a trait lets us swap or add CPU backends
@@ -132,4 +166,46 @@ pub trait Transcriber {
 
     /// Transcribe a mono 16 kHz `f32` PCM slice in `[-1.0, 1.0]`.
     fn transcribe(&mut self, samples_16k: &[f32]) -> Result<String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn srt_timestamp_and_formatting_match_subrip_spec() {
+        assert_eq!(format_srt_timestamp(0), "00:00:00,000");
+        assert_eq!(format_srt_timestamp(3_789), "00:00:03,789");
+        assert_eq!(format_srt_timestamp(3_661_005), "01:01:01,005");
+
+        let segs = vec![
+            TranscriptSegment {
+                text: "Hello world.".into(),
+                start_ms: 0,
+                end_ms: 1_500,
+                model: "moonshine-tiny".into(),
+                inference_ms: 100,
+            },
+            TranscriptSegment {
+                text: "   ".into(),
+                start_ms: 1_500,
+                end_ms: 2_000,
+                model: "moonshine-tiny".into(),
+                inference_ms: 10,
+            },
+            TranscriptSegment {
+                text: "Second line.".into(),
+                start_ms: 2_100,
+                end_ms: 4_250,
+                model: "moonshine-tiny".into(),
+                inference_ms: 110,
+            },
+        ];
+
+        let srt = format_srt(&segs);
+        assert_eq!(
+            srt,
+            "1\n00:00:00,000 --> 00:00:01,500\nHello world.\n\n2\n00:00:02,100 --> 00:00:04,250\nSecond line.\n\n"
+        );
+    }
 }

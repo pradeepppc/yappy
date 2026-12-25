@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { Yappy } from "../dist/index.js";
+import { parseSha256Sums, resolveTarget } from "../scripts/install.mjs";
 
 function makeMockBin(dir, scriptBody) {
   const binPath = join(dir, "mock-yappy");
@@ -104,4 +105,27 @@ test("pre-aborted signal rejects listen and returns empty stream", async () => {
     events.push(ev);
   }
   assert.deepEqual(events, []);
+});
+
+test("install script resolves targets and parses SHA256SUMS", () => {
+  assert.deepEqual(resolveTarget("darwin", "arm64"), {
+    target: "aarch64-apple-darwin",
+    ext: "tar.gz",
+    exe: "yappy",
+  });
+  assert.deepEqual(resolveTarget("linux", "x64"), {
+    target: "x86_64-unknown-linux-gnu",
+    ext: "tar.gz",
+    exe: "yappy",
+  });
+  assert.deepEqual(resolveTarget("win32", "x64"), {
+    target: "x86_64-pc-windows-msvc",
+    ext: "zip",
+    exe: "yappy.exe",
+  });
+  assert.equal(resolveTarget("freebsd", "arm64"), null);
+
+  const hash = "a".repeat(64);
+  const sums = parseSha256Sums(`${hash}  yappy-aarch64-apple-darwin.tar.gz\n`);
+  assert.equal(sums.get("yappy-aarch64-apple-darwin.tar.gz"), hash);
 });

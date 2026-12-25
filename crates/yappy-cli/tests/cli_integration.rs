@@ -158,5 +158,19 @@ fn real_silero_vad_and_moonshine_cli_end_to_end() {
             "unexpected transcript: {text}"
         );
         assert_eq!(parsed["model"], "moonshine-tiny");
+
+        // Also verify --srt outputs a valid SubRip cue with VAD timestamps.
+        let srt_out = Command::new(yappy_bin())
+            .args(["file", wav.to_str().unwrap(), "--srt", "--offline"])
+            .output()
+            .unwrap();
+        assert!(
+            srt_out.status.success(),
+            "yappy file --srt failed: {}",
+            String::from_utf8_lossy(&srt_out.stderr)
+        );
+        let srt = String::from_utf8_lossy(&srt_out.stdout);
+        assert!(srt.starts_with("1\n"), "expected SRT cue 1, got: {srt}");
+        assert!(srt.contains(" --> "), "expected SRT arrow, got: {srt}");
     }
 }

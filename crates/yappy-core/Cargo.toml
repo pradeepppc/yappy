@@ -15,6 +15,7 @@ ort = { version = "2.0.0-rc.15", features = ["download-binaries", "ndarray"] }
 ringbuf = "0.4"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "flac", "wav", "pcm"] }
 tempfile = "3"
 thiserror = "2"
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }

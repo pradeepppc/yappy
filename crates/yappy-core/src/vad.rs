@@ -351,6 +351,21 @@ impl<V: Vad> EndpointDetector<V> {
     }
 }
 
+/// Run `EndpointDetector` over an entire 16 kHz mono buffer (e.g. a decoded audio file)
+/// and return all voiced utterances with accurate timestamps.
+pub fn segment_audio<V: Vad>(
+    samples_16k: &[f32],
+    vad: V,
+    config: EndpointConfig,
+) -> Result<Vec<SpeechSegment>> {
+    let mut detector = EndpointDetector::new(vad, config);
+    let mut segments = detector.push_samples(samples_16k)?;
+    if let Some(last) = detector.flush() {
+        segments.push(last);
+    }
+    Ok(segments)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

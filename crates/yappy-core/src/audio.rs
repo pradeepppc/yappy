@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -6,8 +7,131 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
 
 use crate::{Error, Result, TARGET_SAMPLE_RATE};
+
+/// Load any supported audio file (WAV, MP3, OGG Vorbis, FLAC), mix down to mono,
+/// and resample to 16 kHz `f32` PCM.
+pub fn load_audio_16k(path: impl AsRef<Path>) -> Result<Vec<f32>> {
+    let path = path.as_ref();
+    let is_wav = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+
+    if is_wav {
+        if let Ok(samples) = load_wav_16k(path) {
+            return Ok(samples);
+        }
+    }
+
+    load_with_symphonia_16k(path)
+}
+
+fn load_with_symphonia_16k(path: &Path) -> Result<Vec<f32>> {
+    let file = File::open(path)
+        .map_err(|e| Error::Audio(format!("failed to open audio '{}': {e}", path.display())))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .map_err(|e| Error::Audio(format!("unsupported or invalid audio '{}': {e}", path.display())))?;
+
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| Error::Audio(format!("no decodable audio track in '{}'", path.display())))?;
+
+    let track_id = track.id;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| Error::Audio(format!("failed creating decoder for '{}': {e}", path.display())))?;
+
+    let mut out_16k = Vec::new();
+    let mut resampler: Option<StreamingResampler> = None;
+    let mut last_rate: Option<u32> = None;
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(e) => {
+                return Err(Error::Audio(format!(
+                    "failed reading packet from '{}': {e}",
+                    path.display()
+                )));
+            }
+        };
+
+        if packet.track_id() != track_id {
+            continue;
+        }
+
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(e) => {
+                return Err(Error::Audio(format!(
+                    "failed decoding audio '{}': {e}",
+                    path.display()
+                )));
+            }
+        };
+
+        let spec = *decoded.spec();
+        let channels = spec.channels.count().max(1);
+        let rate = spec.rate;
+        if rate == 0 {
+            return Err(Error::Audio(format!(
+                "audio '{}' reported 0 Hz sample rate",
+                path.display()
+            )));
+        }
+
+        let buf = sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+        if buf.capacity() < decoded.capacity() * channels {
+            *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        }
+        buf.copy_interleaved_ref(decoded);
+
+        let sanitized: Vec<f32> = buf
+            .samples()
+            .iter()
+            .map(|&v| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 })
+            .collect();
+        let mono = downmix_to_mono(&sanitized, channels);
+        if last_rate != Some(rate) {
+            resampler = Some(StreamingResampler::new(rate, TARGET_SAMPLE_RATE));
+            last_rate = Some(rate);
+        }
+        if let Some(rs) = resampler.as_mut() {
+            out_16k.extend(rs.process(&mono));
+        }
+    }
+
+    Ok(out_16k)
+}
 
 /// Load a WAV file from disk, mix down to mono, and resample to 16 kHz `f32` PCM.
 pub fn load_wav_16k(path: impl AsRef<Path>) -> Result<Vec<f32>> {

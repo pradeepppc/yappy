@@ -22,7 +22,7 @@ Non-goals for v0.1–v0.2:
 Everything flows through a simple linear audio pipeline:
 
 ```text
-  [ Microphone (cpal) ]  or  [ WAV File (hound) ]
+  [ Microphone (cpal) ]  or  [ Audio File (WAV/MP3/OGG/FLAC via symphonia) ]
             |
             v
   [ Lock-free Ring Buffer (ringbuf) ]  --> whole-frame SPSC transfer
@@ -37,7 +37,7 @@ Everything flows through a simple linear audio pipeline:
   [ Moonshine ONNX (ort, CPU) ]        --> encoder -> KV-cached greedy decoder
             |
             v
-  [ Output Formatter ]                 --> stdout (text | jsonl)
+  [ Output Formatter ]                 --> stdout (text | jsonl | srt)
 ```
 
 In live mic mode (`yappy`), the real-time `cpal` audio callback is allocation-free and lock-free: it pushes only complete interleaved frames into a bounded `ringbuf` SPSC ring buffer. The consumer thread downmixes to mono, runs a stateful linear resampler (preserving fractional phase across chunks), feeds 32 ms frames (512 samples + 64-sample v5 context) into Silero VAD, and triggers Moonshine once trailing silence crosses `--silence-ms` (default 700 ms).
@@ -163,4 +163,4 @@ yappy/
 
 - **v0.1 (Done):** Core Rust CLI (`yappy`, `yappy file`, `yappy models`), Silero VAD v5, pinned SHA-256 Moonshine `tiny`/`base` ONNX inference.
 - **v0.2 (Done):** Live partial streaming (`--live`), `StreamEvent` JSONL schema, Node/Python/Web SDKs, CI workflow.
-- **v0.3 (Planned):** Cross-platform GitHub Release binaries + install-time binary downloaders for npm/PyPI, VAD-segmented timestamps for `yappy file`, `--srt` output, and MP3/OGG decoding.
+- **v0.3 (Done):** Pure-Rust MP3/OGG/FLAC/WAV decoding (`symphonia`), VAD-segmented file timestamps (`--segments`), `--srt` subtitle export, cross-platform GitHub Release workflow (`.github/workflows/release.yml`), and SHA-256-verified binary downloaders for `@yappy/node` and `yappy-stt`.

@@ -18,8 +18,11 @@ yappy --stream --live --json
 git commit -m "$(yappy)"
 gh issue create --title "Login bug" --body "$(yappy)"
 
-# Transcribe a WAV file offline with timestamps
-yappy file recording.wav --json --offline
+# Transcribe an audio file (WAV, MP3, OGG, FLAC) offline
+yappy file recording.mp3 --json --offline
+
+# Generate SubRip (.srt) subtitles with VAD-segmented timestamps
+yappy file podcast.ogg --srt > captions.srt
 ```
 
 ## SDKs (same event contract everywhere)

@@ -23,6 +23,7 @@
   "files": [
     "dist",
     "bin",
+    "scripts",
     "README.md"
   ],
   "engines": {
@@ -30,6 +31,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "postinstall": "node scripts/install.mjs",
     "prepublishOnly": "npm run build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node --test test/*.test.mjs"

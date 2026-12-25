@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import yappy_stt
 from yappy_stt import FinalEvent, PartialEvent, Yappy, YappyError
+from yappy_stt.install import parse_sha256_sums, resolve_target
 
 
 def _make_mock_bin(tmpdir: str, body: str) -> str:
@@ -71,6 +72,16 @@ print(json.dumps({"text": "ok", "start_ms": 0, "end_ms": 500, "model": "moonshin
                 Yappy(binary_path="/nonexistent/yappy-missing").listen()
             with self.assertRaises(YappyError):
                 Yappy(binary_path="/nonexistent/yappy-missing").transcribe_file("clip.wav")
+
+    def test_install_target_resolution_and_checksum_parsing(self) -> None:
+        self.assertEqual(resolve_target("darwin", "arm64"), ("aarch64-apple-darwin", "tar.gz", "yappy"))
+        self.assertEqual(resolve_target("linux", "x86_64"), ("x86_64-unknown-linux-gnu", "tar.gz", "yappy"))
+        self.assertEqual(resolve_target("win32", "AMD64"), ("x86_64-pc-windows-msvc", "zip", "yappy.exe"))
+        self.assertIsNone(resolve_target("freebsd", "riscv64"))
+
+        digest = "b" * 64
+        parsed = parse_sha256_sums(f"{digest}  yappy-x86_64-unknown-linux-gnu.tar.gz\n")
+        self.assertEqual(parsed["yappy-x86_64-unknown-linux-gnu.tar.gz"], digest)
 
 
 if __name__ == "__main__":

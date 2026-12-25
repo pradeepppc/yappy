@@ -17,6 +17,9 @@ dependencies = []
 Homepage = "https://github.com/pradeepppc/yappy"
 Repository = "https://github.com/pradeepppc/yappy"
 
+[project.scripts]
+yappy-download = "yappy_stt.install:main"
+
 [tool.setuptools.packages.find]
 include = ["yappy_stt*"]
 
