@@ -2625,7 +2625,9 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "ctrlc",
+ "hound",
  "serde_json",
+ "tempfile",
  "yappy-core",
 ]
 
