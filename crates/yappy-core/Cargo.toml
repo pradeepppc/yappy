@@ -1,0 +1,21 @@
+[package]
+name = "yappy-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core offline CPU-only speech-to-text engine for yappy (audio, VAD, Moonshine ONNX)"
+
+[dependencies]
+cpal = "0.15"
+dirs = "5"
+hound = "3.5"
+ndarray = "0.17"
+ort = { version = "2.0.0-rc.15", features = ["download-binaries", "ndarray"] }
+ringbuf = "0.4"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+ureq = "2.10"

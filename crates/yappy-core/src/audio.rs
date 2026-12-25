@@ -1,0 +1,443 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
+
+use crate::{Error, Result, TARGET_SAMPLE_RATE};
+
+/// Load a WAV file from disk, mix down to mono, and resample to 16 kHz `f32` PCM.
+pub fn load_wav_16k(path: impl AsRef<Path>) -> Result<Vec<f32>> {
+    let path = path.as_ref();
+    let mut reader = hound::WavReader::open(path)
+        .map_err(|e| Error::Audio(format!("failed to open WAV '{}': {e}", path.display())))?;
+    let spec = reader.spec();
+
+    if spec.channels == 0 {
+        return Err(Error::Audio("WAV file reports 0 channels".into()));
+    }
+    if spec.sample_rate == 0 {
+        return Err(Error::Audio("WAV file reports 0 Hz sample rate".into()));
+    }
+
+    let interleaved: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Float, 32) => reader
+            .samples::<f32>()
+            .map(|s| {
+                s.map(|v| {
+                    if v.is_finite() {
+                        v.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::Audio(format!("failed reading f32 samples: {e}")))?,
+        (hound::SampleFormat::Int, 8) => reader
+            .samples::<i8>()
+            .map(|s| s.map(|v| (v as f32 / 128.0).clamp(-1.0, 1.0)))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::Audio(format!("failed reading i8 samples: {e}")))?,
+        (hound::SampleFormat::Int, 16) => reader
+            .samples::<i16>()
+            .map(|s| s.map(|v| (v as f32 / 32768.0).clamp(-1.0, 1.0)))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::Audio(format!("failed reading i16 samples: {e}")))?,
+        (hound::SampleFormat::Int, 24) => {
+            let scale = (1u32 << 23) as f32;
+            reader
+                .samples::<i32>()
+                .map(|s| s.map(|v| (v as f32 / scale).clamp(-1.0, 1.0)))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| Error::Audio(format!("failed reading i24 samples: {e}")))?
+        }
+        (hound::SampleFormat::Int, 32) => {
+            let scale = (1u64 << 31) as f32;
+            reader
+                .samples::<i32>()
+                .map(|s| s.map(|v| (v as f32 / scale).clamp(-1.0, 1.0)))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| Error::Audio(format!("failed reading i32 samples: {e}")))?
+        }
+        (fmt, bits) => {
+            return Err(Error::Audio(format!(
+                "unsupported WAV format: {fmt:?} {bits}-bit"
+            )));
+        }
+    };
+
+    let mono = downmix_to_mono(&interleaved, spec.channels as usize);
+    Ok(resample_linear(&mono, spec.sample_rate, TARGET_SAMPLE_RATE))
+}
+
+/// Mix interleaved multi-channel audio down to mono by averaging channels.
+pub fn downmix_to_mono(interleaved: &[f32], channels: usize) -> Vec<f32> {
+    if channels <= 1 {
+        return interleaved.to_vec();
+    }
+    let inv = 1.0 / channels as f32;
+    interleaved
+        .chunks_exact(channels)
+        .map(|frame| frame.iter().sum::<f32>() * inv)
+        .collect()
+}
+
+/// Linearly resample an entire mono `f32` buffer from `from_rate` to `to_rate`.
+pub fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
+    if input.is_empty() || from_rate == 0 || to_rate == 0 {
+        return Vec::new();
+    }
+    if from_rate == to_rate {
+        return input.to_vec();
+    }
+
+    let ratio = from_rate as f64 / to_rate as f64;
+    let out_len = ((input.len() as f64) / ratio).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len);
+
+    for i in 0..out_len {
+        let src_pos = i as f64 * ratio;
+        let idx = src_pos.floor() as usize;
+        let frac = (src_pos - idx as f64) as f32;
+
+        let s0 = input[idx.min(input.len() - 1)];
+        let s1 = input[(idx + 1).min(input.len() - 1)];
+        out.push(s0 + (s1 - s0) * frac);
+    }
+
+    out
+}
+
+/// Stateful linear resampler that preserves fractional phase across streaming chunks.
+///
+/// Prevents phase resets and boundary clicks on non-integer ratios such as 44.1 kHz -> 16 kHz.
+pub struct StreamingResampler {
+    ratio: f64,
+    phase: f64,
+    prev_sample: Option<f32>,
+}
+
+impl StreamingResampler {
+    pub fn new(from_rate: u32, to_rate: u32) -> Self {
+        let ratio = if from_rate == 0 || to_rate == 0 {
+            1.0
+        } else {
+            from_rate as f64 / to_rate as f64
+        };
+        Self {
+            ratio,
+            phase: 0.0,
+            prev_sample: None,
+        }
+    }
+
+    /// Process the next chunk of mono samples and return resampled output.
+    pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        if (self.ratio - 1.0).abs() < f64::EPSILON {
+            self.prev_sample = input.last().copied();
+            return input.to_vec();
+        }
+
+        let estimated = ((input.len() as f64) / self.ratio).ceil() as usize + 2;
+        let mut out = Vec::with_capacity(estimated);
+
+        let mut pos = self.phase;
+        let len = input.len() as f64;
+
+        while pos < len {
+            let idx = pos.floor() as isize;
+            let frac = (pos - idx as f64) as f32;
+
+            let s0 = if idx < 0 {
+                self.prev_sample.unwrap_or(input[0])
+            } else {
+                input[idx as usize]
+            };
+            let s1_idx = idx + 1;
+            let s1 = if (s1_idx as usize) < input.len() {
+                input[s1_idx as usize]
+            } else {
+                break;
+            };
+
+            out.push(s0 + (s1 - s0) * frac);
+            pos += self.ratio;
+        }
+
+        self.phase = pos - len;
+        self.prev_sample = input.last().copied();
+        out
+    }
+}
+
+/// Result of polling a live microphone capture stream.
+pub enum CaptureEvent {
+    Chunk(Vec<f32>),
+    Timeout,
+    Closed,
+}
+
+/// Handle to an active microphone stream. Dropping it stops capture cleanly.
+///
+/// The real-time `cpal` audio callback only pushes `f32` samples into a lock-free
+/// ring buffer (zero heap allocations, zero blocking). Downmixing and stateful
+/// resampling happen on the consumer side in `recv_timeout`.
+pub struct MicCapture {
+    _stream: cpal::Stream,
+    consumer: HeapCons<f32>,
+    channels: usize,
+    resampler: StreamingResampler,
+    closed: Arc<AtomicBool>,
+    leftover: Vec<f32>,
+}
+
+impl MicCapture {
+    /// Start capturing from the system default input device, emitting 16 kHz mono chunks.
+    pub fn start() -> Result<Self> {
+        let host = cpal::default_host();
+        let device = host
+            .default_input_device()
+            .ok_or_else(|| Error::Audio("no default microphone found".into()))?;
+
+        let config = device
+            .default_input_config()
+            .map_err(|e| Error::Audio(format!("failed to query mic config: {e}")))?;
+
+        let sample_rate = config.sample_rate().0;
+        let channels = (config.channels() as usize).max(1);
+
+        // ~4 seconds of raw interleaved hardware audio in a lock-free SPSC ring buffer.
+        let rb_capacity = (sample_rate as usize) * channels * 4;
+        let rb = HeapRb::<f32>::new(rb_capacity.max(16_384));
+        let (producer, consumer) = rb.split();
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_cb = Arc::clone(&closed);
+        let err_fn = move |err| {
+            eprintln!("yappy: audio stream error: {err}");
+            closed_cb.store(true, Ordering::SeqCst);
+        };
+
+        let stream_config: cpal::StreamConfig = config.clone().into();
+        let stream = match config.sample_format() {
+            cpal::SampleFormat::F32 => build_stream::<f32>(&device, &stream_config, producer, err_fn)?,
+            cpal::SampleFormat::F64 => build_stream::<f64>(&device, &stream_config, producer, err_fn)?,
+            cpal::SampleFormat::I8 => build_stream::<i8>(&device, &stream_config, producer, err_fn)?,
+            cpal::SampleFormat::U8 => build_stream::<u8>(&device, &stream_config, producer, err_fn)?,
+            cpal::SampleFormat::I16 => build_stream::<i16>(&device, &stream_config, producer, err_fn)?,
+            cpal::SampleFormat::U16 => build_stream::<u16>(&device, &stream_config, producer, err_fn)?,
+            cpal::SampleFormat::I32 => build_stream::<i32>(&device, &stream_config, producer, err_fn)?,
+            cpal::SampleFormat::U32 => build_stream::<u32>(&device, &stream_config, producer, err_fn)?,
+            other => {
+                return Err(Error::Audio(format!(
+                    "unsupported microphone sample format: {other:?}"
+                )));
+            }
+        };
+
+        stream
+            .play()
+            .map_err(|e| Error::Audio(format!("failed to start mic stream: {e}")))?;
+
+        Ok(Self {
+            _stream: stream,
+            consumer,
+            channels,
+            resampler: StreamingResampler::new(sample_rate, TARGET_SAMPLE_RATE),
+            closed,
+            leftover: Vec::new(),
+        })
+    }
+
+    /// Wait up to `timeout` for the next 16 kHz mono PCM chunk.
+    pub fn recv_timeout(&mut self, timeout: Duration) -> CaptureEvent {
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            let available = self.consumer.occupied_len();
+            if available >= self.channels {
+                let mut raw = std::mem::take(&mut self.leftover);
+                let prev_len = raw.len();
+                raw.resize(prev_len + available, 0.0);
+                let read = self.consumer.pop_slice(&mut raw[prev_len..]);
+                raw.truncate(prev_len + read);
+
+                let usable = (raw.len() / self.channels) * self.channels;
+                if usable < raw.len() {
+                    self.leftover.extend_from_slice(&raw[usable..]);
+                    raw.truncate(usable);
+                }
+
+                let mono = downmix_to_mono(&raw, self.channels);
+                let resampled = self.resampler.process(&mono);
+                if !resampled.is_empty() {
+                    return CaptureEvent::Chunk(resampled);
+                }
+            }
+
+            if self.closed.load(Ordering::SeqCst) {
+                return CaptureEvent::Closed;
+            }
+            if Instant::now() >= deadline {
+                return CaptureEvent::Timeout;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn build_stream<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    mut producer: HeapProd<f32>,
+    err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
+) -> Result<cpal::Stream>
+where
+    T: cpal::SizedSample + cpal::Sample,
+    f32: cpal::FromSample<T>,
+{
+    let stream = device
+        .build_input_stream(
+            config,
+            move |data: &[T], _| {
+                // Lock-free, allocation-free push into the SPSC ring buffer.
+                for &sample in data {
+                    let s = cpal::Sample::to_sample::<f32>(sample);
+                    if producer.try_push(s).is_err() {
+                        break;
+                    }
+                }
+            },
+            err_fn,
+            None,
+        )
+        .map_err(|e| Error::Audio(format!("failed to build mic stream: {e}")))?;
+
+    Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downmix_averages_stereo_channels() {
+        let stereo = vec![1.0, -1.0, 0.5, 0.5, 0.2, 0.8];
+        let mono = downmix_to_mono(&stereo, 2);
+        assert_eq!(mono.len(), 3);
+        assert!((mono[0] - 0.0).abs() < 1e-6);
+        assert!((mono[1] - 0.5).abs() < 1e-6);
+        assert!((mono[2] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resample_edge_cases() {
+        assert!(resample_linear(&[], 48_000, 16_000).is_empty());
+        assert!(resample_linear(&[0.5], 0, 16_000).is_empty());
+        assert!(resample_linear(&[0.5], 48_000, 0).is_empty());
+        assert_eq!(resample_linear(&[0.25], 48_000, 16_000), vec![0.25]);
+
+        // Upsampling 8 kHz -> 16 kHz doubles length
+        let up = resample_linear(&[0.0, 1.0, 0.0, -1.0], 8_000, 16_000);
+        assert_eq!(up.len(), 8);
+
+        // Non-integer ratio 44.1 kHz -> 16 kHz
+        let input = vec![0.25f32; 44_100];
+        let out = resample_linear(&input, 44_100, 16_000);
+        assert_eq!(out.len(), 16_000);
+    }
+
+    #[test]
+    fn streaming_resampler_preserves_phase_across_chunks_44100_to_16000() {
+        // 1 second of 440 Hz sine at 44.1 kHz fed in small irregular chunks.
+        let total_in = 44_100usize;
+        let full: Vec<f32> = (0..total_in)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 44_100.0).sin())
+            .collect();
+
+        let mut resampler = StreamingResampler::new(44_100, 16_000);
+        let mut streamed = Vec::new();
+        for chunk in full.chunks(512) {
+            streamed.extend(resampler.process(chunk));
+        }
+
+        // Should be within 1 sample of 16,000 samples (no drift).
+        assert!((streamed.len() as isize - 16_000).abs() <= 2);
+        // Check continuity against a single-shot resample in the middle.
+        let batch = resample_linear(&full, 44_100, 16_000);
+        let max_diff = streamed
+            .iter()
+            .zip(batch.iter())
+            .take(15_900)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "max phase diff was {max_diff}");
+    }
+
+    #[test]
+    fn load_wav_roundtrip_16bit_stereo_and_i16_min_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav_path = dir.path().join("test.wav");
+
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 32_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&wav_path, spec).unwrap();
+        for _ in 0..1600 {
+            writer.write_sample(16384i16).unwrap();
+            writer.write_sample(16384i16).unwrap();
+        }
+        for _ in 0..1600 {
+            writer.write_sample(i16::MIN).unwrap();
+            writer.write_sample(i16::MIN).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let samples = load_wav_16k(&wav_path).unwrap();
+        assert_eq!(samples.len(), 1600);
+        assert!((samples[0] - 0.5).abs() < 1e-3);
+        assert!(samples.iter().all(|&s| (-1.0..=1.0).contains(&s)));
+    }
+
+    #[test]
+    fn load_wav_f32_sanitizes_nan_and_8bit_works() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let f32_path = dir.path().join("f32.wav");
+        let spec_f32 = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut w = hound::WavWriter::create(&f32_path, spec_f32).unwrap();
+        w.write_sample(f32::NAN).unwrap();
+        w.write_sample(2.5f32).unwrap();
+        w.finalize().unwrap();
+        let out = load_wav_16k(&f32_path).unwrap();
+        assert_eq!(out, vec![0.0, 1.0]);
+
+        let i8_path = dir.path().join("i8.wav");
+        let spec_i8 = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 8,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w8 = hound::WavWriter::create(&i8_path, spec_i8).unwrap();
+        w8.write_sample(64i8).unwrap();
+        w8.finalize().unwrap();
+        let out8 = load_wav_16k(&i8_path).unwrap();
+        assert!((out8[0] - 0.5).abs() < 1e-3);
+    }
+}
