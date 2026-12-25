@@ -12,7 +12,9 @@ use yappy_core::models::{
 };
 use yappy_core::moonshine::MoonshineTranscriber;
 use yappy_core::vad::{EndpointConfig, EndpointDetector, SileroVad};
-use yappy_core::{Error, ModelKind, Result, TranscriptSegment, Transcriber, TARGET_SAMPLE_RATE};
+use yappy_core::{
+    Error, ModelKind, Result, StreamEvent, TranscriptSegment, Transcriber, TARGET_SAMPLE_RATE,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliModel {
@@ -61,6 +63,14 @@ struct Cli {
     /// Emit one line/object per utterance until Ctrl+C
     #[arg(long)]
     stream: bool,
+
+    /// Show live partial words while speaking (stderr preview in text mode, partial events in --json)
+    #[arg(long, conflicts_with = "manual")]
+    live: bool,
+
+    /// Interval (ms) between live partial updates when --live is enabled
+    #[arg(long, default_value_t = 450, value_parser = parse_positive_usize, conflicts_with = "manual")]
+    partial_ms: usize,
 
     /// Record until Enter is pressed instead of auto-stopping on silence
     #[arg(long, conflicts_with = "stream")]
@@ -228,6 +238,11 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
     }
 
     let mut emitted_any = false;
+    let partial_interval = Duration::from_millis(cli.partial_ms as u64);
+    let mut last_partial_at = Instant::now();
+    let mut last_partial_text = String::new();
+    let mut showing_preview = false;
+
     while !interrupted.load(Ordering::SeqCst) {
         if loader.as_ref().is_some_and(|h| h.is_finished()) {
             resolve_transcriber(&mut transcriber, &mut loader)?;
@@ -237,6 +252,8 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
                 let segments = detector.push_samples(&chunk)?;
                 for seg in segments {
                     if interrupted.load(Ordering::SeqCst) {
+                        drop(mic);
+                        clear_live_preview(&mut showing_preview);
                         join_loader_quietly(&mut loader);
                         return Ok(());
                     }
@@ -244,6 +261,9 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
                     let start = Instant::now();
                     let text = t.transcribe(&seg.samples)?;
                     let inference_ms = start.elapsed().as_millis() as u64;
+
+                    clear_live_preview(&mut showing_preview);
+                    last_partial_text.clear();
 
                     if !text.is_empty() {
                         let out = TranscriptSegment {
@@ -253,11 +273,46 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
                             model: t.model_name().to_string(),
                             inference_ms,
                         };
-                        emit_segment(&out, cli.json)?;
+                        emit_final(&out, cli.json, cli.live)?;
                         emitted_any = true;
                         if !cli.stream {
                             drop(mic);
                             return Ok(());
+                        }
+                    }
+                }
+
+                // Live partial updates while the user is actively speaking.
+                if cli.live
+                    && detector.in_speech()
+                    && last_partial_at.elapsed() >= partial_interval
+                {
+                    if let Some(t) = transcriber.as_mut() {
+                        let active = detector.active_samples();
+                        let max_partial_samples =
+                            yappy_core::moonshine::MAX_SINGLE_PASS_SECONDS * TARGET_SAMPLE_RATE as usize;
+                        // Wait until ~320 ms of speech is buffered, and skip re-transcribing
+                        // past a single encoder window so live partials never stall VAD.
+                        if active.len() >= (TARGET_SAMPLE_RATE as usize / 3)
+                            && active.len() <= max_partial_samples
+                        {
+                            if let Ok(partial) = t.transcribe(active) {
+                                if !partial.is_empty() && partial != last_partial_text {
+                                    last_partial_text = partial.clone();
+                                    if cli.json {
+                                        let ev = StreamEvent::Partial {
+                                            text: partial,
+                                            start_ms: detector.active_start_ms(),
+                                            end_ms: detector.current_ms(),
+                                            model: t.model_name().to_string(),
+                                        };
+                                        emit_event(&ev)?;
+                                    } else {
+                                        render_live_preview(&partial, &mut showing_preview);
+                                    }
+                                }
+                            }
+                            last_partial_at = Instant::now();
                         }
                     }
                 }
@@ -268,6 +323,7 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
     }
 
     drop(mic);
+    clear_live_preview(&mut showing_preview);
     if interrupted.load(Ordering::SeqCst) {
         join_loader_quietly(&mut loader);
         return Ok(());
@@ -286,7 +342,7 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
                 model: t.model_name().to_string(),
                 inference_ms,
             };
-            emit_segment(&out, cli.json)?;
+            emit_final(&out, cli.json, cli.live)?;
             emitted_any = true;
         }
     }
@@ -455,6 +511,47 @@ fn format_segment(seg: &TranscriptSegment, as_json: bool) -> Result<Option<Strin
     }
 }
 
+fn emit_event(ev: &StreamEvent) -> Result<()> {
+    let line = serde_json::to_string(ev)
+        .map_err(|e| Error::Inference(format!("JSON serialize failed: {e}")))?;
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{line}")?;
+    stdout.flush()?;
+    Ok(())
+}
+
+fn emit_final(seg: &TranscriptSegment, as_json: bool, live: bool) -> Result<()> {
+    if as_json && live {
+        emit_event(&StreamEvent::Final(seg.clone()))
+    } else {
+        emit_segment(seg, as_json)
+    }
+}
+
+fn render_live_preview(text: &str, showing_preview: &mut bool) {
+    if !io::stderr().is_terminal() {
+        return;
+    }
+    let clean: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .take(100)
+        .collect();
+    let mut stderr = io::stderr().lock();
+    let _ = write!(stderr, "\r\x1b[2Kyappy: {clean}");
+    let _ = stderr.flush();
+    *showing_preview = true;
+}
+
+fn clear_live_preview(showing_preview: &mut bool) {
+    if *showing_preview && io::stderr().is_terminal() {
+        let mut stderr = io::stderr().lock();
+        let _ = write!(stderr, "\r\x1b[2K");
+        let _ = stderr.flush();
+    }
+    *showing_preview = false;
+}
+
 fn emit_segment(seg: &TranscriptSegment, as_json: bool) -> Result<()> {
     if let Some(line) = format_segment(seg, as_json)? {
         let mut stdout = io::stdout().lock();
@@ -510,5 +607,38 @@ mod tests {
         assert_eq!(parsed["text"], "hello world");
         assert_eq!(parsed["start_ms"], 100);
         assert_eq!(parsed["inference_ms"], 95);
+    }
+
+    #[test]
+    fn cli_parses_live_and_stream_event_serializes_type_tag() {
+        let cli = Cli::try_parse_from(["yappy", "--stream", "--live", "--partial-ms", "300", "--json"])
+            .expect("should parse --live and --partial-ms");
+        assert!(cli.stream);
+        assert!(cli.live);
+        assert_eq!(cli.partial_ms, 300);
+        assert!(Cli::try_parse_from(["yappy", "--partial-ms", "0"]).is_err());
+
+        let partial = StreamEvent::Partial {
+            text: "hello".into(),
+            start_ms: 0,
+            end_ms: 350,
+            model: "moonshine-tiny".into(),
+        };
+        let p_json: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&partial).unwrap()).unwrap();
+        assert_eq!(p_json["type"], "partial");
+        assert_eq!(p_json["text"], "hello");
+
+        let final_ev = StreamEvent::Final(TranscriptSegment {
+            text: "hello world".into(),
+            start_ms: 0,
+            end_ms: 900,
+            model: "moonshine-tiny".into(),
+            inference_ms: 120,
+        });
+        let f_json: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&final_ev).unwrap()).unwrap();
+        assert_eq!(f_json["type"], "final");
+        assert_eq!(f_json["inference_ms"], 120);
     }
 }

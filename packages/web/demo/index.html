@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>yappy — offline browser speech-to-text</title>
+    <style>
+      body {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        max-width: 680px;
+        margin: 48px auto;
+        padding: 0 16px;
+        background: #0d1117;
+        color: #e6edf3;
+      }
+      button {
+        font: inherit;
+        padding: 10px 18px;
+        border-radius: 6px;
+        border: 1px solid #30363d;
+        background: #238636;
+        color: #fff;
+        cursor: pointer;
+      }
+      button:disabled { opacity: 0.5; cursor: not-allowed; }
+      #status { color: #8b949e; margin: 12px 0; }
+      #partial { color: #58a6ff; min-height: 1.5em; margin: 12px 0; }
+      #output {
+        white-space: pre-wrap;
+        background: #161b22;
+        border: 1px solid #30363d;
+        border-radius: 6px;
+        padding: 16px;
+        min-height: 140px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>yappy web demo</h1>
+    <p>100% client-side Moonshine ONNX (WASM, CPU-only, zero backend).</p>
+    <button id="toggle">Load model &amp; start listening</button>
+    <div id="status">Idle</div>
+    <div id="partial"></div>
+    <div id="output"></div>
+
+    <script type="module">
+      import { YappyWeb } from "../dist/index.js";
+
+      // Self-contained CDN module worker so this static demo works without a bundler.
+      // In Vite/Next.js/Webpack apps, omit `workerUrl` so your bundler resolves `@huggingface/transformers`.
+      const cdnWorkerCode = `
+        import { pipeline } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.4.0";
+        const REPOS = {
+          tiny: "onnx-community/moonshine-tiny-ONNX",
+          base: "onnx-community/moonshine-base-ONNX",
+        };
+        let asr = null;
+        let model = "tiny";
+        let queue = Promise.resolve();
+        async function handle(msg) {
+          try {
+            if (msg.type === "init") {
+              model = msg.model;
+              asr = await pipeline("automatic-speech-recognition", REPOS[model], {
+                dtype: "q8",
+                device: "wasm",
+                progress_callback: (info) => self.postMessage({
+                  type: "progress", status: info.status ?? "loading", file: info.file, progress: info.progress
+                }),
+              });
+              self.postMessage({ id: msg.id, type: "ready", model: "moonshine-" + model });
+            } else if (msg.type === "transcribe") {
+              const t0 = performance.now();
+              const out = await asr(msg.samples);
+              const text = (Array.isArray(out) ? out.map((x) => x.text ?? "").join(" ") : (out.text ?? "")).trim();
+              self.postMessage({
+                id: msg.id, type: "result", text,
+                inference_ms: Math.round(performance.now() - t0), model: "moonshine-" + model
+              });
+            }
+          } catch (err) {
+            self.postMessage({ id: msg.id, type: "error", message: err?.message ?? String(err) });
+          }
+        }
+        self.addEventListener("message", (e) => { queue = queue.then(() => handle(e.data)); });
+      `;
+      const workerUrl = URL.createObjectURL(new Blob([cdnWorkerCode], { type: "application/javascript" }));
+
+      const btn = document.getElementById("toggle");
+      const statusEl = document.getElementById("status");
+      const partialEl = document.getElementById("partial");
+      const outputEl = document.getElementById("output");
+
+      const yappy = new YappyWeb({ model: "tiny", live: true, workerUrl });
+      let running = false;
+      let loaded = false;
+
+      yappy.on("partial", (ev) => {
+        partialEl.textContent = `... ${ev.text}`;
+      });
+      yappy.on("final", (ev) => {
+        partialEl.textContent = "";
+        outputEl.textContent += `${ev.text}\n`;
+        statusEl.textContent = `Listening (${ev.inference_ms} ms)`;
+      });
+      yappy.on("error", (err) => {
+        statusEl.textContent = `Error: ${err.message}`;
+      });
+
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          if (!running) {
+            if (!loaded) {
+              statusEl.textContent = "Downloading Moonshine tiny (~26 MB, cached after first load)...";
+              await yappy.init((p) => {
+                if (typeof p.progress === "number") {
+                  statusEl.textContent = `Loading ${p.file ?? "model"}: ${Math.round(p.progress)}%`;
+                }
+              });
+              loaded = true;
+            }
+            await yappy.start();
+            running = true;
+            btn.textContent = "Stop listening";
+            statusEl.textContent = "Listening...";
+          } else {
+            await yappy.stop();
+            running = false;
+            btn.textContent = "Start listening";
+            statusEl.textContent = "Stopped";
+          }
+        } catch (err) {
+          statusEl.textContent = `Error: ${err.message}`;
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    </script>
+  </body>
+</html>

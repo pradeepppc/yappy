@@ -205,6 +205,27 @@ impl<V: Vad> EndpointDetector<V> {
         }
     }
 
+    /// Returns true while the detector is currently accumulating a voiced utterance.
+    pub fn in_speech(&self) -> bool {
+        self.in_speech
+    }
+
+    /// Borrow the samples accumulated so far for the in-progress utterance.
+    /// Useful for periodic live partial transcription while the user is still speaking.
+    pub fn active_samples(&self) -> &[f32] {
+        &self.active_samples
+    }
+
+    /// Start timestamp (ms) of the currently active utterance.
+    pub fn active_start_ms(&self) -> u64 {
+        self.utterance_start_ms
+    }
+
+    /// Current stream timeline position in milliseconds.
+    pub fn current_ms(&self) -> u64 {
+        self.total_frames_seen * VAD_FRAME_MS
+    }
+
     /// Feed a chunk of 16 kHz mono audio and collect any completed utterances.
     pub fn push_samples(&mut self, samples: &[f32]) -> Result<Vec<SpeechSegment>> {
         self.pending.extend(samples.iter().copied());

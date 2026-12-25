@@ -102,6 +102,19 @@ pub struct TranscriptSegment {
     pub inference_ms: u64,
 }
 
+/// Streaming event emitted in `--live --json` mode (and consumed by SDKs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum StreamEvent {
+    Partial {
+        text: String,
+        start_ms: u64,
+        end_ms: u64,
+        model: String,
+    },
+    Final(TranscriptSegment),
+}
+
 /// Core speech-to-text backend abstraction.
 ///
 /// Keeping inference behind a trait lets us swap or add CPU backends

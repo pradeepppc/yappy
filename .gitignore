@@ -8,3 +8,7 @@ models/
 *.ort
 *.bin
 *.wav
+node_modules/
+packages/*/dist/
+**/__pycache__/
+*.egg-info/

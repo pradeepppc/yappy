@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yappy-stt"
+version = "0.1.0"
+description = "Offline, CPU-only English speech-to-text SDK for Python (wraps the yappy binary)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = []
+
+[tool.setuptools.packages.find]
+include = ["yappy_stt*"]
+
+[tool.setuptools.package-data]
+yappy_stt = ["py.typed", "bin/*"]
