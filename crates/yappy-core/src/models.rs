@@ -119,9 +119,13 @@ pub fn is_model_cached(kind: ModelKind) -> bool {
         .all(|a| model_dir.join(a.filename).is_file())
 }
 
+/// Hard safety cap on a single downloaded artifact (200 MiB) to prevent
+/// unbounded disk writes from malformed or unexpected HTTP responses.
+const MAX_ARTIFACT_BYTES: u64 = 200 * 1024 * 1024;
+
 fn ensure_artifact(dir: &Path, artifact: &ModelArtifact, offline: bool) -> Result<PathBuf> {
     let dest = dir.join(artifact.filename);
-    if dest.is_file() {
+    if dest.is_file() && fs::metadata(&dest).is_ok_and(|m| m.len() > 0) {
         return Ok(dest);
     }
 
@@ -163,11 +167,18 @@ fn write_verified_atomic(
     let mut tmp = NamedTempFile::new_in(dir)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
+    let mut total_written: u64 = 0;
 
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
+        }
+        total_written = total_written.saturating_add(n as u64);
+        if total_written > MAX_ARTIFACT_BYTES {
+            return Err(Error::Model(format!(
+                "download for '{filename}' exceeded maximum size limit ({MAX_ARTIFACT_BYTES} bytes)"
+            )));
         }
         tmp.write_all(&buf[..n])?;
         hasher.update(&buf[..n]);

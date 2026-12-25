@@ -8,8 +8,14 @@ version = "0.1.0"
 description = "Offline, CPU-only English speech-to-text SDK for Python (wraps the yappy binary)"
 readme = "README.md"
 license = { text = "MIT" }
+authors = [{ name = "Pradeep Pallikila" }]
+keywords = ["speech-to-text", "stt", "offline", "moonshine", "onnx", "cli"]
 requires-python = ">=3.9"
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/pradeepppc/yappy"
+Repository = "https://github.com/pradeepppc/yappy"
 
 [tool.setuptools.packages.find]
 include = ["yappy_stt*"]

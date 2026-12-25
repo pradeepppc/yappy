@@ -6,9 +6,15 @@ type WorkerRequest =
   | { id: number; type: "init"; model: ModelKind }
   | { id: number; type: "transcribe"; samples: Float32Array };
 
-const MODEL_REPOS: Record<ModelKind, string> = {
-  tiny: "onnx-community/moonshine-tiny-ONNX",
-  base: "onnx-community/moonshine-base-ONNX",
+const MODEL_SPECS: Record<ModelKind, { repo: string; revision: string }> = {
+  tiny: {
+    repo: "onnx-community/moonshine-tiny-ONNX",
+    revision: "a6da1241cd305dcd64eab1edbd615f2bb9aabb95",
+  },
+  base: {
+    repo: "onnx-community/moonshine-base-ONNX",
+    revision: "b1e9b6aae3c3c7298f10c3798393fdf38e8fbbad",
+  },
 };
 
 let asr: AutomaticSpeechRecognitionPipeline | null = null;
@@ -21,8 +27,9 @@ async function handleRequest(msg: WorkerRequest): Promise<void> {
   try {
     if (msg.type === "init") {
       loadedModel = msg.model;
-      const repo = MODEL_REPOS[msg.model];
-      asr = (await (pipeline as Function)("automatic-speech-recognition", repo, {
+      const spec = MODEL_SPECS[msg.model];
+      asr = (await (pipeline as Function)("automatic-speech-recognition", spec.repo, {
+        revision: spec.revision,
         dtype: "q8",
         device: "wasm",
         progress_callback: (info: Record<string, unknown>) => {
@@ -43,8 +50,10 @@ async function handleRequest(msg: WorkerRequest): Promise<void> {
       if (!asr) {
         throw new Error("Worker not initialized — call init() first");
       }
+      const durationSec = msg.samples.length / 16_000;
+      const maxNewTokens = Math.min(448, Math.max(16, Math.ceil(durationSec * 6)));
       const start = performance.now();
-      const out = await asr(msg.samples);
+      const out = await asr(msg.samples, { max_new_tokens: maxNewTokens } as Record<string, unknown>);
       const inferenceMs = Math.round(performance.now() - start);
       const text = Array.isArray(out)
         ? out.map((x) => x.text ?? "").join(" ").trim()

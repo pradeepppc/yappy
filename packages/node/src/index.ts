@@ -77,7 +77,7 @@ function appendBounded(buf: string, chunk: string): string {
 }
 
 function terminateChild(child: ChildProcess): void {
-  if (child.exitCode !== null || child.signalCode !== null || child.killed) return;
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null || child.killed) return;
   if (process.platform === "win32") {
     child.kill();
     return;

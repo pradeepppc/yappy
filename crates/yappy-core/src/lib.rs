@@ -3,7 +3,7 @@ pub mod models;
 pub mod moonshine;
 pub mod vad;
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -12,9 +12,16 @@ use thiserror::Error;
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 
 static ORT_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+static ORT_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Return the process-wide ONNX Runtime environment, initializing it once on first call.
 pub(crate) fn ort_env() -> Result<ort::environment::Environment> {
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env.clone());
+    }
+    let _guard = ORT_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(env) = ORT_ENV.get() {
         return Ok(env.clone());
     }

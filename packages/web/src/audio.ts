@@ -92,6 +92,7 @@ export class BrowserMic {
   private ctx: AudioContext | null = null;
   private worklet: AudioWorkletNode | null = null;
   private source: MediaStreamAudioSourceNode | null = null;
+  private sinkGain: GainNode | null = null;
 
   async start(onChunk: (samples16k: Float32Array) => void): Promise<void> {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -137,7 +138,13 @@ export class BrowserMic {
         }
       };
 
+      // Route through a muted GainNode into destination so Safari/Chromium
+      // continuously pull the AudioWorklet graph without echoing mic audio.
+      this.sinkGain = this.ctx.createGain();
+      this.sinkGain.gain.value = 0;
       this.source.connect(this.worklet);
+      this.worklet.connect(this.sinkGain);
+      this.sinkGain.connect(this.ctx.destination);
     } catch (err) {
       await this.stop();
       throw err;
@@ -145,7 +152,11 @@ export class BrowserMic {
   }
 
   async stop(): Promise<void> {
-    this.worklet?.disconnect();
+    if (this.worklet) {
+      this.worklet.port.onmessage = null;
+      this.worklet.disconnect();
+    }
+    this.sinkGain?.disconnect();
     this.source?.disconnect();
     this.stream?.getTracks().forEach((t) => t.stop());
     if (this.ctx) {
@@ -156,6 +167,7 @@ export class BrowserMic {
       }
     }
     this.worklet = null;
+    this.sinkGain = null;
     this.source = null;
     this.stream = null;
     this.ctx = null;

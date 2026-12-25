@@ -30,17 +30,19 @@ yappy file recording.wav --json --offline
 
 ## Build from source
 
+Requires Rust (`rustup`). On Linux, also install ALSA headers (`sudo apt-get install libasound2-dev pkg-config`). The first build downloads prebuilt ONNX Runtime binaries via `ort`.
+
 ```bash
 cargo build --release
 ./target/release/yappy
 ```
 
-On first run, `yappy` downloads the quantized Moonshine `tiny` model (~26 MB) and Silero VAD (~2 MB), verifies their SHA-256 checksums, and caches them locally.
+On first run, `yappy` downloads the quantized Moonshine `tiny` model (~26 MB) and Silero VAD v5 (~2 MB), verifies their SHA-256 checksums, and caches them locally.
 
 ## Design targets
 
 - **CPU-only:** ~220–380 ms inference on an ordinary laptop CPU (~8–16x faster than real-time).
-- **Small footprint:** ~26 MB (`tiny`) or ~57 MB (`base`) quantized model, zero GPU required.
+- **Small footprint:** ~26 MB (`tiny`) or ~57 MB (`base`) quantized model, ~250 MB RSS on short commands, zero GPU required.
 - **Cross-platform:** macOS, Linux, and Windows from one Rust codebase, plus WASM in browsers.
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full technical design and tradeoffs.

@@ -132,9 +132,9 @@ enum ModelAction {
     List,
     /// Download a model and Silero VAD into the local cache
     Download {
-        /// Model to download
-        #[arg(value_enum, default_value_t = CliModel::Tiny)]
-        model: CliModel,
+        /// Model to download (defaults to --model / YAPPY_MODEL)
+        #[arg(value_enum)]
+        model: Option<CliModel>,
     },
     /// Print the active model cache directory
     Path,
@@ -163,6 +163,9 @@ fn main() -> ExitCode {
             if interrupted.load(Ordering::SeqCst) {
                 return ExitCode::from(130);
             }
+            if matches!(&err, Error::Io(io_err) if io_err.kind() == io::ErrorKind::BrokenPipe) {
+                return ExitCode::SUCCESS;
+            }
             eprintln!("yappy: {err}");
             ExitCode::FAILURE
         }
@@ -174,7 +177,7 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
 
     match &cli.command {
         Some(Commands::Models { action }) => {
-            return run_models_command(action, cli.offline);
+            return run_models_command(action, cli.model, cli.offline);
         }
         Some(Commands::File { path }) => {
             let kind: ModelKind = cli.model.into();
@@ -465,7 +468,7 @@ fn run_manual_capture(
     Ok(())
 }
 
-fn run_models_command(action: &ModelAction, offline: bool) -> Result<()> {
+fn run_models_command(action: &ModelAction, default_model: CliModel, offline: bool) -> Result<()> {
     match action {
         ModelAction::List => {
             for kind in [ModelKind::Tiny, ModelKind::Base] {
@@ -484,7 +487,7 @@ fn run_models_command(action: &ModelAction, offline: bool) -> Result<()> {
                     "cannot download models while --offline is set".into(),
                 ));
             }
-            let kind: ModelKind = (*model).into();
+            let kind: ModelKind = model.unwrap_or(default_model).into();
             let paths = ensure_moonshine_model(kind, false)?;
             let vad = ensure_silero_vad(false)?;
             let model_dir = paths.encoder.parent().unwrap_or(paths.encoder.as_path());

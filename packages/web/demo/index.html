@@ -50,9 +50,9 @@
       // In Vite/Next.js/Webpack apps, omit `workerUrl` so your bundler resolves `@huggingface/transformers`.
       const cdnWorkerCode = `
         import { pipeline } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.4.0";
-        const REPOS = {
-          tiny: "onnx-community/moonshine-tiny-ONNX",
-          base: "onnx-community/moonshine-base-ONNX",
+        const SPECS = {
+          tiny: { repo: "onnx-community/moonshine-tiny-ONNX", revision: "a6da1241cd305dcd64eab1edbd615f2bb9aabb95" },
+          base: { repo: "onnx-community/moonshine-base-ONNX", revision: "b1e9b6aae3c3c7298f10c3798393fdf38e8fbbad" },
         };
         let asr = null;
         let model = "tiny";
@@ -61,7 +61,9 @@
           try {
             if (msg.type === "init") {
               model = msg.model;
-              asr = await pipeline("automatic-speech-recognition", REPOS[model], {
+              const spec = SPECS[model];
+              asr = await pipeline("automatic-speech-recognition", spec.repo, {
+                revision: spec.revision,
                 dtype: "q8",
                 device: "wasm",
                 progress_callback: (info) => self.postMessage({
@@ -71,7 +73,8 @@
               self.postMessage({ id: msg.id, type: "ready", model: "moonshine-" + model });
             } else if (msg.type === "transcribe") {
               const t0 = performance.now();
-              const out = await asr(msg.samples);
+              const maxNewTokens = Math.min(448, Math.max(16, Math.ceil((msg.samples.length / 16000) * 6)));
+              const out = await asr(msg.samples, { max_new_tokens: maxNewTokens });
               const text = (Array.isArray(out) ? out.map((x) => x.text ?? "").join(" ") : (out.text ?? "")).trim();
               self.postMessage({
                 id: msg.id, type: "result", text,
@@ -85,6 +88,7 @@
         self.addEventListener("message", (e) => { queue = queue.then(() => handle(e.data)); });
       `;
       const workerUrl = URL.createObjectURL(new Blob([cdnWorkerCode], { type: "application/javascript" }));
+      window.addEventListener("beforeunload", () => URL.revokeObjectURL(workerUrl));
 
       const btn = document.getElementById("toggle");
       const statusEl = document.getElementById("status");

@@ -53,9 +53,12 @@ def _spawn(args: List[str], env: dict[str, str]) -> subprocess.Popen[str]:
         raise YappyError(f"failed to start yappy binary '{args[0]}': {exc}") from exc
 
 
-def _start_stderr_drain(proc: subprocess.Popen[str]) -> tuple[threading.Thread, List[str]]:
+def _start_stderr_drain(
+    proc: subprocess.Popen[str],
+) -> tuple[threading.Thread, List[str], threading.Lock]:
     """Continuously drain stderr in a daemon thread to avoid OS pipe buffer deadlocks."""
     chunks: List[str] = []
+    lock = threading.Lock()
     size = [0]
 
     def _reader() -> None:
@@ -66,20 +69,21 @@ def _start_stderr_drain(proc: subprocess.Popen[str]) -> tuple[threading.Thread, 
                 data = proc.stderr.read(4096)
                 if not data:
                     break
-                chunks.append(data)
-                size[0] += len(data)
-                while size[0] > _MAX_STDERR_CHARS and len(chunks) > 1:
-                    removed = chunks.pop(0)
-                    size[0] -= len(removed)
-        except OSError:
+                with lock:
+                    chunks.append(data)
+                    size[0] += len(data)
+                    while size[0] > _MAX_STDERR_CHARS and len(chunks) > 1:
+                        removed = chunks.pop(0)
+                        size[0] -= len(removed)
+        except (OSError, ValueError):
             pass
 
     t = threading.Thread(target=_reader, daemon=True)
     t.start()
-    return t, chunks
+    return t, chunks, lock
 
 
-def _terminate(proc: subprocess.Popen[str]) -> None:
+def _terminate_process(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is None:
         try:
             if sys.platform == "win32":
@@ -92,6 +96,9 @@ def _terminate(proc: subprocess.Popen[str]) -> None:
             proc.wait(timeout=1.0)
         except OSError:
             pass
+
+
+def _close_pipes(proc: subprocess.Popen[str]) -> None:
     for pipe in (proc.stdout, proc.stderr):
         if pipe is not None:
             try:
@@ -176,7 +183,7 @@ class Yappy:
             args.extend(["--vad-threshold", str(vad_threshold)])
 
         proc = _spawn(args, self._env())
-        drain_thread, stderr_chunks = _start_stderr_drain(proc)
+        drain_thread, stderr_chunks, stderr_lock = _start_stderr_drain(proc)
         final_seg: Optional[TranscriptSegment] = None
         default_model = self._default_model_name()
 
@@ -203,11 +210,13 @@ class Yappy:
             code = proc.wait()
             drain_thread.join(timeout=1.0)
             if code != 0:
-                stderr = "".join(stderr_chunks).strip()
+                with stderr_lock:
+                    stderr = "".join(stderr_chunks).strip()
                 raise YappyError(stderr or f"yappy exited with code {code}")
         finally:
-            _terminate(proc)
+            _terminate_process(proc)
             drain_thread.join(timeout=0.5)
+            _close_pipes(proc)
 
         return final_seg or TranscriptSegment(
             text="",
@@ -224,8 +233,15 @@ class Yappy:
         silence_ms: Optional[int] = None,
         vad_threshold: Optional[float] = None,
         partial_ms: Optional[int] = None,
+        stop_event: Optional[threading.Event] = None,
     ) -> Iterator[StreamEvent]:
-        """Yield live `PartialEvent` and `FinalEvent` objects continuously."""
+        """Yield live `PartialEvent` and `FinalEvent` objects continuously.
+
+        Pass a `threading.Event` as `stop_event` to cancel streaming cleanly from another thread.
+        """
+        if stop_event is not None and stop_event.is_set():
+            return
+
         args = [resolve_binary(self.binary_path), *self._common_args(), "--stream", "--json"]
         if live:
             args.append("--live")
@@ -237,8 +253,17 @@ class Yappy:
             args.extend(["--vad-threshold", str(vad_threshold)])
 
         proc = _spawn(args, self._env())
-        drain_thread, stderr_chunks = _start_stderr_drain(proc)
+        drain_thread, stderr_chunks, stderr_lock = _start_stderr_drain(proc)
         default_model = self._default_model_name()
+
+        if stop_event is not None:
+            def _watcher() -> None:
+                while proc.poll() is None:
+                    if stop_event.wait(timeout=0.05):
+                        _terminate_process(proc)
+                        return
+
+            threading.Thread(target=_watcher, daemon=True).start()
 
         try:
             assert proc.stdout is not None
@@ -266,12 +291,15 @@ class Yappy:
 
             code = proc.wait()
             drain_thread.join(timeout=1.0)
-            if code not in (0, 130):
-                stderr = "".join(stderr_chunks).strip()
+            cancelled = stop_event is not None and stop_event.is_set()
+            if code not in (0, 130) and not cancelled:
+                with stderr_lock:
+                    stderr = "".join(stderr_chunks).strip()
                 raise YappyError(stderr or f"yappy exited with code {code}")
         finally:
-            _terminate(proc)
+            _terminate_process(proc)
             drain_thread.join(timeout=0.5)
+            _close_pipes(proc)
 
     def _run_capture(self, args: List[str]) -> subprocess.CompletedProcess[str]:
         try:

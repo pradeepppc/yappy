@@ -227,14 +227,14 @@ impl MicCapture {
 
         let stream_config: cpal::StreamConfig = config.clone().into();
         let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => build_stream::<f32>(&device, &stream_config, producer, err_fn)?,
-            cpal::SampleFormat::F64 => build_stream::<f64>(&device, &stream_config, producer, err_fn)?,
-            cpal::SampleFormat::I8 => build_stream::<i8>(&device, &stream_config, producer, err_fn)?,
-            cpal::SampleFormat::U8 => build_stream::<u8>(&device, &stream_config, producer, err_fn)?,
-            cpal::SampleFormat::I16 => build_stream::<i16>(&device, &stream_config, producer, err_fn)?,
-            cpal::SampleFormat::U16 => build_stream::<u16>(&device, &stream_config, producer, err_fn)?,
-            cpal::SampleFormat::I32 => build_stream::<i32>(&device, &stream_config, producer, err_fn)?,
-            cpal::SampleFormat::U32 => build_stream::<u32>(&device, &stream_config, producer, err_fn)?,
+            cpal::SampleFormat::F32 => build_stream::<f32>(&device, &stream_config, channels, producer, err_fn)?,
+            cpal::SampleFormat::F64 => build_stream::<f64>(&device, &stream_config, channels, producer, err_fn)?,
+            cpal::SampleFormat::I8 => build_stream::<i8>(&device, &stream_config, channels, producer, err_fn)?,
+            cpal::SampleFormat::U8 => build_stream::<u8>(&device, &stream_config, channels, producer, err_fn)?,
+            cpal::SampleFormat::I16 => build_stream::<i16>(&device, &stream_config, channels, producer, err_fn)?,
+            cpal::SampleFormat::U16 => build_stream::<u16>(&device, &stream_config, channels, producer, err_fn)?,
+            cpal::SampleFormat::I32 => build_stream::<i32>(&device, &stream_config, channels, producer, err_fn)?,
+            cpal::SampleFormat::U32 => build_stream::<u32>(&device, &stream_config, channels, producer, err_fn)?,
             other => {
                 return Err(Error::Audio(format!(
                     "unsupported microphone sample format: {other:?}"
@@ -296,6 +296,7 @@ impl MicCapture {
 fn build_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
+    channels: usize,
     mut producer: HeapProd<f32>,
     err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream>
@@ -303,12 +304,16 @@ where
     T: cpal::SizedSample + cpal::Sample,
     f32: cpal::FromSample<T>,
 {
+    let channels = channels.max(1);
     let stream = device
         .build_input_stream(
             config,
             move |data: &[T], _| {
-                // Lock-free, allocation-free push into the SPSC ring buffer.
-                for &sample in data {
+                // Only push complete interleaved frames so ring-buffer overflow
+                // can never shift multi-channel alignment.
+                let vacant_frames = producer.vacant_len() / channels;
+                let max_samples = (vacant_frames * channels).min((data.len() / channels) * channels);
+                for &sample in &data[..max_samples] {
                     let s = cpal::Sample::to_sample::<f32>(sample);
                     if producer.try_push(s).is_err() {
                         break;

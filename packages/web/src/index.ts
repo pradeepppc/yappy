@@ -46,6 +46,9 @@ export class YappyWeb {
 
   private worker: Worker | null = null;
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  private destroyed = false;
+  private startSeq = 0;
   private mic: BrowserMic | null = null;
   private nextId = 1;
   private pending = new Map<
@@ -100,46 +103,63 @@ export class YappyWeb {
     if (this.initialized && this.worker) {
       return;
     }
+    this.destroyed = false;
     const unsubProgress = onProgress ? this.on("progress", onProgress) : undefined;
 
     try {
-      if (!this.worker) {
-        const url = this.workerUrl ?? new URL("./worker.js", import.meta.url);
-        this.worker = new Worker(url, { type: "module" });
-        this.worker.onmessage = (ev: MessageEvent<Record<string, unknown>>) => {
-          const msg = ev.data;
-          if (msg.type === "progress") {
-            const progress: LoadProgress = {
-              status: String(msg.status ?? "loading"),
-              file: typeof msg.file === "string" ? msg.file : undefined,
-              progress: typeof msg.progress === "number" ? msg.progress : undefined,
-            };
-            this.listeners.progress.forEach((fn) => fn(progress));
-            return;
-          }
-          const id = Number(msg.id);
-          const entry = this.pending.get(id);
-          if (!entry) return;
-          this.pending.delete(id);
-          if (msg.type === "error") {
-            entry.reject(new Error(String(msg.message ?? "worker error")));
-          } else {
-            entry.resolve(msg);
-          }
-        };
-        this.worker.onerror = (ev) => {
-          const err = new Error(ev.message || "yappy worker failed to load");
-          this.rejectAllPending(err);
-          this.listeners.error.forEach((fn) => fn(err));
-          if (!this.initialized) {
-            this.worker?.terminate();
-            this.worker = null;
-          }
-        };
+      if (this.initPromise) {
+        await this.initPromise;
+        return;
       }
 
-      await this.callWorker({ type: "init", model: this.model });
-      this.initialized = true;
+      this.initPromise = (async () => {
+        if (!this.worker) {
+          const url = this.workerUrl ?? new URL("./worker.js", import.meta.url);
+          this.worker = new Worker(url, { type: "module" });
+          this.worker.onmessage = (ev: MessageEvent<Record<string, unknown>>) => {
+            const msg = ev.data;
+            if (msg.type === "progress") {
+              const progress: LoadProgress = {
+                status: String(msg.status ?? "loading"),
+                file: typeof msg.file === "string" ? msg.file : undefined,
+                progress: typeof msg.progress === "number" ? msg.progress : undefined,
+              };
+              this.listeners.progress.forEach((fn) => fn(progress));
+              return;
+            }
+            const id = Number(msg.id);
+            const entry = this.pending.get(id);
+            if (!entry) return;
+            this.pending.delete(id);
+            if (msg.type === "error") {
+              entry.reject(new Error(String(msg.message ?? "worker error")));
+            } else {
+              entry.resolve(msg);
+            }
+          };
+          this.worker.onerror = (ev) => {
+            const err = new Error(ev.message || "yappy worker crashed");
+            this.initialized = false;
+            this.initPromise = null;
+            this.worker?.terminate();
+            this.worker = null;
+            this.rejectAllPending(err);
+            if (!this.destroyed) {
+              this.listeners.error.forEach((fn) => fn(err));
+            }
+          };
+        }
+
+        await this.callWorker({ type: "init", model: this.model });
+        this.initialized = true;
+      })();
+
+      try {
+        await this.initPromise;
+      } catch (err) {
+        this.initPromise = null;
+        throw err;
+      }
     } finally {
       unsubProgress?.();
     }
@@ -147,8 +167,12 @@ export class YappyWeb {
 
   /** Start listening from the user's microphone and emitting partial/final events. */
   async start(): Promise<void> {
+    const mySeq = ++this.startSeq;
     if (!this.initialized || !this.worker) {
       await this.init();
+    }
+    if (mySeq !== this.startSeq || this.destroyed) {
+      return;
     }
     if (this.mic) {
       await this.mic.stop();
@@ -158,11 +182,16 @@ export class YappyWeb {
     this.resetBuffer();
     const mic = new BrowserMic();
     await mic.start((chunk) => this.handleAudioChunk(chunk));
+    if (mySeq !== this.startSeq || this.destroyed) {
+      await mic.stop();
+      return;
+    }
     this.mic = mic;
   }
 
   /** Stop microphone capture and wait for any in-flight utterance finalizations. */
   async stop(): Promise<void> {
+    this.startSeq++;
     if (this.mic) {
       await this.mic.stop();
       this.mic = null;
@@ -195,10 +224,12 @@ export class YappyWeb {
 
   /** Release microphone and terminate the Web Worker cleanly. */
   async destroy(): Promise<void> {
+    this.destroyed = true;
     await this.stop();
     this.worker?.terminate();
     this.worker = null;
     this.initialized = false;
+    this.initPromise = null;
     this.rejectAllPending(new Error("YappyWeb destroyed"));
   }
 
@@ -293,8 +324,10 @@ export class YappyWeb {
         this.listeners.event.forEach((fn) => fn(ev));
       }
     } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      this.listeners.error.forEach((fn) => fn(error));
+      if (!this.destroyed) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.listeners.error.forEach((fn) => fn(error));
+      }
     } finally {
       this.partialInFlight = false;
     }

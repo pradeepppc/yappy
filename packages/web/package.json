@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "description": "Offline, CPU-only English speech-to-text SDK for web apps (runs Moonshine ONNX in a Web Worker via WASM)",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pradeepppc/yappy.git",
+    "directory": "packages/web"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -18,7 +26,6 @@
   },
   "files": [
     "dist",
-    "demo",
     "README.md"
   ],
   "scripts": {
