@@ -22,6 +22,7 @@ pub const MAX_SINGLE_PASS_SECONDS: usize = 25;
 struct KvInputSpec {
     input_name: String,
     output_name: String,
+    is_encoder: bool,
     num_heads: usize,
     head_dim: usize,
 }
@@ -116,6 +117,7 @@ impl MoonshineTranscriber {
                 kv_specs.push(KvInputSpec {
                     input_name: inp.name().to_string(),
                     output_name: format!("present.{suffix}"),
+                    is_encoder: suffix.contains(".encoder."),
                     num_heads,
                     head_dim,
                 });
@@ -242,15 +244,20 @@ impl MoonshineTranscriber {
             generated.push(next_token as u32);
 
             // Only retain KV caches when the merged decoder actually uses them.
+            // Cross-attention (`.encoder.`) caches are computed once on step 0 and must
+            // NOT be overwritten on subsequent steps, where Optimum returns dummy tensors.
             if self.decoder_has_use_cache {
                 let mut updates: Vec<(String, ArrayD<f32>)> = Vec::with_capacity(self.kv_specs.len());
                 for spec in &self.kv_specs {
+                    if use_cache && spec.is_encoder {
+                        continue;
+                    }
                     if let Some(val) = outputs.get(&spec.output_name) {
                         let arr = val
                             .try_extract_array::<f32>()
                             .map_err(|e| Error::Inference(format!("KV extract error: {e}")))?
                             .to_owned();
-                        if arr.ndim() == 4 && arr.shape()[2] > 0 {
+                        if arr.ndim() == 4 && arr.shape()[0] > 0 && arr.shape()[2] > 0 {
                             updates.push((spec.input_name.clone(), arr));
                         }
                     }
