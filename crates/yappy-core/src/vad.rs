@@ -37,8 +37,10 @@ impl SileroVad {
         let env = crate::ort_env()?;
         let session = Session::builder(&env)
             .map_err(|e| Error::Inference(format!("failed creating ORT builder: {e}")))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .with_optimization_level(GraphOptimizationLevel::Level1)
             .map_err(|e| Error::Inference(format!("failed setting ORT opt level: {e}")))?
+            .with_memory_pattern(false)
+            .map_err(|e| Error::Inference(format!("failed setting ORT memory pattern: {e}")))?
             .with_intra_threads(1)
             .map_err(|e| Error::Inference(format!("failed setting ORT threads: {e}")))?
             .commit_from_file(path)

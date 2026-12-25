@@ -13,9 +13,9 @@ use crate::{Error, ModelKind, Result, Transcriber, TARGET_SAMPLE_RATE};
 const BOS_TOKEN_ID: i64 = 1;
 const EOS_TOKEN_ID: i64 = 2;
 
-/// Maximum audio chunk length (25 s) fed into a single encoder pass to bound
-/// attention memory and stay well within Moonshine's decoder token cap.
-pub const MAX_SINGLE_PASS_SECONDS: usize = 25;
+/// Maximum audio chunk length (12 s) fed into a single encoder pass to keep
+/// peak RAM low on CPU-only laptops and stay well within Moonshine's token cap.
+pub const MAX_SINGLE_PASS_SECONDS: usize = 12;
 
 /// Metadata for a single `past_key_values.*` input tensor in the merged Moonshine decoder.
 #[derive(Debug, Clone)]
@@ -45,8 +45,10 @@ impl MoonshineTranscriber {
 
         let encoder = Session::builder(&env)
             .map_err(|e| Error::Inference(format!("ORT builder error: {e}")))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .with_optimization_level(GraphOptimizationLevel::Level1)
             .map_err(|e| Error::Inference(format!("ORT opt level error: {e}")))?
+            .with_memory_pattern(false)
+            .map_err(|e| Error::Inference(format!("ORT memory pattern error: {e}")))?
             .with_intra_threads(threads)
             .map_err(|e| Error::Inference(format!("ORT thread error: {e}")))?
             .commit_from_file(&paths.encoder)
@@ -59,8 +61,10 @@ impl MoonshineTranscriber {
 
         let decoder = Session::builder(&env)
             .map_err(|e| Error::Inference(format!("ORT builder error: {e}")))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .with_optimization_level(GraphOptimizationLevel::Level1)
             .map_err(|e| Error::Inference(format!("ORT opt level error: {e}")))?
+            .with_memory_pattern(false)
+            .map_err(|e| Error::Inference(format!("ORT memory pattern error: {e}")))?
             .with_intra_threads(threads)
             .map_err(|e| Error::Inference(format!("ORT thread error: {e}")))?
             .commit_from_file(&paths.decoder)

@@ -200,10 +200,9 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
 
     let kind: ModelKind = cli.model.into();
     let model_paths = ensure_moonshine_model(kind, cli.offline)?;
-    let mut transcriber = MoonshineTranscriber::load(kind, &model_paths, threads)?;
 
     if cli.manual {
-        return run_manual_capture(&cli, &mut transcriber, interrupted);
+        return run_manual_capture(&cli, kind, model_paths, threads, interrupted);
     }
 
     let vad_path = ensure_silero_vad(cli.offline)?;
@@ -215,7 +214,13 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
     };
     let mut detector = EndpointDetector::new(vad, ep_config);
 
+    // Open the mic first so a mic/permission error exits cleanly without leaving
+    // a detached ONNX Runtime loader thread mid-initialization.
     let mut mic = MicCapture::start()?;
+    let loader = std::thread::spawn(move || MoonshineTranscriber::load(kind, &model_paths, threads));
+    let mut transcriber: Option<MoonshineTranscriber> = None;
+    let mut loader = Some(loader);
+
     if cli.stream {
         eprintln!("yappy: listening (Ctrl+C to stop)...");
     } else {
@@ -224,15 +229,20 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
 
     let mut emitted_any = false;
     while !interrupted.load(Ordering::SeqCst) {
+        if loader.as_ref().is_some_and(|h| h.is_finished()) {
+            resolve_transcriber(&mut transcriber, &mut loader)?;
+        }
         match mic.recv_timeout(Duration::from_millis(50)) {
             CaptureEvent::Chunk(chunk) => {
                 let segments = detector.push_samples(&chunk)?;
                 for seg in segments {
                     if interrupted.load(Ordering::SeqCst) {
+                        join_loader_quietly(&mut loader);
                         return Ok(());
                     }
+                    let t = resolve_transcriber(&mut transcriber, &mut loader)?;
                     let start = Instant::now();
-                    let text = transcriber.transcribe(&seg.samples)?;
+                    let text = t.transcribe(&seg.samples)?;
                     let inference_ms = start.elapsed().as_millis() as u64;
 
                     if !text.is_empty() {
@@ -240,12 +250,13 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
                             text,
                             start_ms: seg.start_ms,
                             end_ms: seg.end_ms,
-                            model: transcriber.model_name().to_string(),
+                            model: t.model_name().to_string(),
                             inference_ms,
                         };
                         emit_segment(&out, cli.json)?;
                         emitted_any = true;
                         if !cli.stream {
+                            drop(mic);
                             return Ok(());
                         }
                     }
@@ -256,35 +267,66 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
         }
     }
 
-    if !interrupted.load(Ordering::SeqCst) {
-        if let Some(seg) = detector.flush() {
-            let start = Instant::now();
-            let text = transcriber.transcribe(&seg.samples)?;
-            let inference_ms = start.elapsed().as_millis() as u64;
-            if !text.is_empty() {
-                let out = TranscriptSegment {
-                    text,
-                    start_ms: seg.start_ms,
-                    end_ms: seg.end_ms,
-                    model: transcriber.model_name().to_string(),
-                    inference_ms,
-                };
-                emit_segment(&out, cli.json)?;
-                emitted_any = true;
-            }
+    drop(mic);
+    if interrupted.load(Ordering::SeqCst) {
+        join_loader_quietly(&mut loader);
+        return Ok(());
+    }
+
+    if let Some(seg) = detector.flush() {
+        let t = resolve_transcriber(&mut transcriber, &mut loader)?;
+        let start = Instant::now();
+        let text = t.transcribe(&seg.samples)?;
+        let inference_ms = start.elapsed().as_millis() as u64;
+        if !text.is_empty() {
+            let out = TranscriptSegment {
+                text,
+                start_ms: seg.start_ms,
+                end_ms: seg.end_ms,
+                model: t.model_name().to_string(),
+                inference_ms,
+            };
+            emit_segment(&out, cli.json)?;
+            emitted_any = true;
         }
     }
 
-    if !emitted_any && cli.fail_empty && !interrupted.load(Ordering::SeqCst) {
+    join_loader_quietly(&mut loader);
+
+    if !emitted_any && cli.fail_empty {
         return Err(Error::Audio("no speech detected".into()));
     }
 
     Ok(())
 }
 
+fn join_loader_quietly(loader: &mut Option<std::thread::JoinHandle<Result<MoonshineTranscriber>>>) {
+    if let Some(handle) = loader.take() {
+        let _ = handle.join();
+    }
+}
+
+fn resolve_transcriber<'a>(
+    slot: &'a mut Option<MoonshineTranscriber>,
+    loader: &mut Option<std::thread::JoinHandle<Result<MoonshineTranscriber>>>,
+) -> Result<&'a mut MoonshineTranscriber> {
+    if slot.is_none() {
+        let handle = loader
+            .take()
+            .ok_or_else(|| Error::Model("model loader handle missing".into()))?;
+        let loaded = handle
+            .join()
+            .map_err(|_| Error::Model("model loader thread panicked".into()))??;
+        *slot = Some(loaded);
+    }
+    Ok(slot.as_mut().unwrap())
+}
+
 fn run_manual_capture(
     cli: &Cli,
-    transcriber: &mut dyn Transcriber,
+    kind: ModelKind,
+    model_paths: yappy_core::models::MoonshineModelPaths,
+    threads: usize,
     interrupted: Arc<AtomicBool>,
 ) -> Result<()> {
     if !io::stdin().is_terminal() {
@@ -294,6 +336,11 @@ fn run_manual_capture(
     }
 
     let mut mic = MicCapture::start()?;
+    let mut loader = Some(std::thread::spawn(move || {
+        MoonshineTranscriber::load(kind, &model_paths, threads)
+    }));
+    let mut transcriber: Option<MoonshineTranscriber> = None;
+
     let stop = Arc::new(AtomicBool::new(false));
     {
         let stop_flag = Arc::clone(&stop);
@@ -311,6 +358,9 @@ fn run_manual_capture(
     let mut samples: Vec<f32> = Vec::new();
 
     while !stop.load(Ordering::SeqCst) && !interrupted.load(Ordering::SeqCst) {
+        if loader.as_ref().is_some_and(|h| h.is_finished()) {
+            resolve_transcriber(&mut transcriber, &mut loader)?;
+        }
         match mic.recv_timeout(Duration::from_millis(50)) {
             CaptureEvent::Chunk(chunk) => {
                 let remaining = max_samples.saturating_sub(samples.len());
@@ -326,9 +376,15 @@ fn run_manual_capture(
         }
     }
 
+    // Release the microphone immediately once recording ends.
+    drop(mic);
+
     if interrupted.load(Ordering::SeqCst) {
+        join_loader_quietly(&mut loader);
         return Ok(());
     }
+
+    let transcriber = resolve_transcriber(&mut transcriber, &mut loader)?;
 
     let duration_ms = ((samples.len() as u64) * 1000) / TARGET_SAMPLE_RATE as u64;
     let start = Instant::now();
