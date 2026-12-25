@@ -1,8 +1,18 @@
 # @yappy/web
 
-100% client-side, CPU-only English speech-to-text for any web app. Runs Moonshine ONNX (~26 MB `tiny` or ~57 MB `base`) inside a Web Worker via WebAssembly, cached in the browser after first load — zero backend server, zero API keys, zero GPU required.
+100% client-side, CPU-only English speech-to-text for any web app. Runs Moonshine ONNX (~30 MB `tiny` or ~57 MB `base`) inside a Web Worker via WebAssembly with RMS energy VAD, cached in the browser after first load — zero backend server, zero API keys, zero GPU required.
 
-## Usage
+## Run the browser demo locally
+
+```bash
+cd packages/web
+npm install
+npm run build
+python3 -m http.server 8080
+# Open http://localhost:8080/demo/ in Chrome, Edge, or Safari
+```
+
+## Usage (with Vite / webpack / esbuild)
 
 ```ts
 import { YappyWeb } from "@yappy/web";
@@ -28,5 +38,5 @@ await yappy.stop();
 
 ## Notes
 - Browsers require `https://` (or `http://localhost`) and a user click/gesture to request microphone access.
-- First load downloads ~26 MB (`tiny`) and caches it in the browser automatically.
-- See [demo/index.html](./demo/index.html) for a working browser example.
+- First load downloads ~30 MB (`tiny`) and caches it in the browser automatically.
+- Without a bundler, pass a custom `workerUrl` (see [demo/index.html](./demo/index.html) for a zero-bundler example).

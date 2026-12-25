@@ -1,7 +1,7 @@
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -114,9 +114,9 @@ pub fn is_model_cached(kind: ModelKind) -> bool {
         return false;
     };
     let model_dir = dir.join(kind.display_name());
-    moonshine_artifacts(kind)
-        .iter()
-        .all(|a| model_dir.join(a.filename).is_file())
+    moonshine_artifacts(kind).iter().all(|a| {
+        fs::metadata(model_dir.join(a.filename)).is_ok_and(|m| m.is_file() && m.len() > 0)
+    })
 }
 
 /// Hard safety cap on a single downloaded artifact (200 MiB) to prevent
@@ -125,7 +125,7 @@ const MAX_ARTIFACT_BYTES: u64 = 200 * 1024 * 1024;
 
 fn ensure_artifact(dir: &Path, artifact: &ModelArtifact, offline: bool) -> Result<PathBuf> {
     let dest = dir.join(artifact.filename);
-    if dest.is_file() && fs::metadata(&dest).is_ok_and(|m| m.len() > 0) {
+    if fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() > 0) {
         return Ok(dest);
     }
 
@@ -138,23 +138,99 @@ fn ensure_artifact(dir: &Path, artifact: &ModelArtifact, offline: bool) -> Resul
     Ok(dest)
 }
 
+#[derive(Debug)]
+enum DownloadOutcome {
+    Retryable(Error),
+    Fatal(Error),
+}
+
+fn parse_uncompressed_content_length(
+    content_length: Option<&str>,
+    content_encoding: Option<&str>,
+) -> Option<u64> {
+    if let Some(enc) = content_encoding {
+        let trimmed = enc.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity") {
+            return None;
+        }
+    }
+    content_length
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+}
+
 /// Download a file to a unique temporary file in `dir`, verify its SHA-256 digest,
 /// sync to disk, and atomically persist into `dest`.
 fn download_atomic(dir: &Path, artifact: &ModelArtifact, dest: &Path) -> Result<()> {
-    eprintln!("yappy: downloading {}...", artifact.filename);
-
+    const MAX_ATTEMPTS: usize = 3;
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(60))
         .build();
 
-    let response = agent
-        .get(artifact.url)
-        .call()
-        .map_err(|e| Error::Model(format!("failed downloading {}: {e}", artifact.url)))?;
+    let mut last_err = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        if attempt == 1 {
+            eprintln!(
+                "yappy: downloading {} (cached locally after first run)...",
+                artifact.filename
+            );
+        } else {
+            eprintln!(
+                "yappy: retrying download of {} (attempt {attempt}/{MAX_ATTEMPTS})...",
+                artifact.filename
+            );
+        }
 
-    let mut reader = response.into_reader();
-    write_verified_atomic(dir, artifact.filename, artifact.sha256, dest, &mut reader)
+        let response = match agent.get(artifact.url).call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, _)) if (300..500).contains(&code) && code != 429 => {
+                return Err(Error::Model(format!(
+                    "HTTP {code} downloading {}",
+                    artifact.url
+                )));
+            }
+            Err(e) => {
+                last_err = Some(Error::Model(format!(
+                    "failed downloading {}: {e}",
+                    artifact.url
+                )));
+                if attempt < MAX_ATTEMPTS {
+                    std::thread::sleep(Duration::from_secs(attempt as u64));
+                    continue;
+                }
+                return Err(last_err.unwrap());
+            }
+        };
+
+        let expected_len = parse_uncompressed_content_length(
+            response.header("Content-Length"),
+            response.header("Content-Encoding"),
+        );
+        let mut reader = response.into_reader();
+        match write_verified_atomic(
+            dir,
+            artifact.filename,
+            artifact.sha256,
+            dest,
+            &mut reader,
+            expected_len,
+            true,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(DownloadOutcome::Fatal(err)) => return Err(err),
+            Err(DownloadOutcome::Retryable(err)) => {
+                last_err = Some(err);
+                if attempt < MAX_ATTEMPTS {
+                    std::thread::sleep(Duration::from_secs(attempt as u64));
+                    continue;
+                }
+                return Err(last_err.unwrap());
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| Error::Model(format!("failed downloading {}", artifact.url))))
 }
 
 fn write_verified_atomic(
@@ -163,45 +239,91 @@ fn write_verified_atomic(
     expected_sha256: &str,
     dest: &Path,
     reader: &mut dyn Read,
-) -> Result<()> {
-    let mut tmp = NamedTempFile::new_in(dir)?;
+    expected_len: Option<u64>,
+    emit_logs: bool,
+) -> std::result::Result<(), DownloadOutcome> {
+    let mut tmp = NamedTempFile::new_in(dir).map_err(|e| DownloadOutcome::Fatal(Error::Io(e)))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total_written: u64 = 0;
+    let is_tty = emit_logs && io::stderr().is_terminal();
+    let mut printed_progress = false;
+    let mut last_progress = Instant::now();
+
+    let clear_tty_line = |printed: bool| {
+        if printed {
+            eprintln!();
+        }
+    };
 
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                clear_tty_line(printed_progress);
+                return Err(DownloadOutcome::Retryable(Error::Io(e)));
+            }
+        };
         if n == 0 {
             break;
         }
         total_written = total_written.saturating_add(n as u64);
         if total_written > MAX_ARTIFACT_BYTES {
-            return Err(Error::Model(format!(
+            clear_tty_line(printed_progress);
+            return Err(DownloadOutcome::Fatal(Error::Model(format!(
                 "download for '{filename}' exceeded maximum size limit ({MAX_ARTIFACT_BYTES} bytes)"
-            )));
+            ))));
         }
-        tmp.write_all(&buf[..n])?;
+        if let Err(e) = tmp.write_all(&buf[..n]) {
+            clear_tty_line(printed_progress);
+            return Err(DownloadOutcome::Fatal(Error::Io(e)));
+        }
         hasher.update(&buf[..n]);
+
+        if is_tty && last_progress.elapsed() >= Duration::from_millis(150) {
+            last_progress = Instant::now();
+            printed_progress = true;
+            let mb = total_written as f64 / (1024.0 * 1024.0);
+            if let Some(total) = expected_len {
+                let total_mb = total as f64 / (1024.0 * 1024.0);
+                let pct = ((total_written.min(total) as f64 / total as f64) * 100.0).round();
+                eprint!("\r\x1b[2Kyappy: downloading {filename}... {mb:.1}/{total_mb:.1} MiB ({pct:.0}%)");
+            } else {
+                eprint!("\r\x1b[2Kyappy: downloading {filename}... {mb:.1} MiB");
+            }
+            let _ = io::stderr().flush();
+        }
     }
-    tmp.as_file().sync_all()?;
+    if let Err(e) = tmp.as_file().sync_all() {
+        clear_tty_line(printed_progress);
+        return Err(DownloadOutcome::Fatal(Error::Io(e)));
+    }
 
     let digest = format!("{:x}", hasher.finalize());
     if !digest.eq_ignore_ascii_case(expected_sha256) {
-        return Err(Error::ChecksumMismatch {
+        clear_tty_line(printed_progress);
+        return Err(DownloadOutcome::Fatal(Error::ChecksumMismatch {
             file: filename.to_string(),
             expected: expected_sha256.to_string(),
             actual: digest,
-        });
+        }));
     }
 
-    match tmp.persist_noclobber(dest) {
-        Ok(_) => Ok(()),
-        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists && dest.is_file() => {
-            // Another concurrent `yappy` process finished writing the same verified file first.
-            Ok(())
-        }
-        Err(err) => Err(Error::Io(err.error)),
+    // Atomically replace `dest` (also recovers cleanly if a previous 0-byte or corrupt file existed).
+    if let Err(err) = tmp.persist(dest) {
+        clear_tty_line(printed_progress);
+        return Err(DownloadOutcome::Fatal(Error::Io(err.error)));
     }
+
+    if emit_logs {
+        let mb = total_written as f64 / (1024.0 * 1024.0);
+        if is_tty {
+            eprintln!("\r\x1b[2Kyappy: downloaded {filename} ({mb:.1} MiB, sha256 ok)");
+        } else {
+            eprintln!("yappy: downloaded {filename} ({mb:.1} MiB, sha256 ok)");
+        }
+    }
+    Ok(())
 }
 
 /// Compute SHA-256 hex digest of a local file.
@@ -263,24 +385,48 @@ mod tests {
             "0000000000000000000000000000000000000000000000000000000000000000",
             &dest,
             &mut data,
+            None,
+            false,
         )
         .unwrap_err();
-        assert!(matches!(err, Error::ChecksumMismatch { .. }));
+        assert!(matches!(
+            err,
+            DownloadOutcome::Fatal(Error::ChecksumMismatch { .. })
+        ));
         assert!(!dest.exists());
     }
 
     #[test]
-    fn verified_atomic_write_succeeds_and_is_idempotent() {
+    fn verified_atomic_write_recovers_zero_byte_file_and_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("model.onnx");
         let expected = "396e8b20d33816a91c6b0941232e3939c42f875eb1d24dccb55d1bf3a3e44503";
 
+        // Pre-existing 0-byte file must be atomically replaced, not left empty.
+        fs::write(&dest, b"").unwrap();
         let mut d1 = Cursor::new(b"yappy");
-        write_verified_atomic(dir.path(), "model.onnx", expected, &dest, &mut d1).unwrap();
+        write_verified_atomic(dir.path(), "model.onnx", expected, &dest, &mut d1, None, false)
+            .unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"yappy");
 
         // Second concurrent persist into existing file succeeds cleanly.
         let mut d2 = Cursor::new(b"yappy");
-        write_verified_atomic(dir.path(), "model.onnx", expected, &dest, &mut d2).unwrap();
+        write_verified_atomic(dir.path(), "model.onnx", expected, &dest, &mut d2, None, false)
+            .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"yappy");
+    }
+
+    #[test]
+    fn content_length_is_ignored_when_content_encoding_is_compressed() {
+        assert_eq!(parse_uncompressed_content_length(Some("1024"), None), Some(1024));
+        assert_eq!(
+            parse_uncompressed_content_length(Some("1024"), Some("identity")),
+            Some(1024)
+        );
+        assert_eq!(
+            parse_uncompressed_content_length(Some("1024"), Some("gzip")),
+            None
+        );
+        assert_eq!(parse_uncompressed_content_length(Some("0"), None), None);
     }
 }

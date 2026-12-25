@@ -6,7 +6,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use yappy_core::audio::{load_audio_16k, CaptureEvent, MicCapture};
+use yappy_core::audio::{load_audio_16k_bounded, CaptureEvent, MicCapture};
 use yappy_core::models::{ensure_moonshine_model, ensure_silero_vad};
 use yappy_core::moonshine::MoonshineTranscriber;
 use yappy_core::text::{post_process, Vocab};
@@ -384,7 +384,8 @@ fn call_transcribe_file(state: &mut McpState, id: Value, args: &Value) -> Value 
             )));
         }
 
-        let samples = load_audio_16k(&path)?;
+        let max_samples = 3600usize * TARGET_SAMPLE_RATE as usize; // 1 hour max decoded PCM
+        let samples = load_audio_16k_bounded(&path, max_samples)?;
 
         if segments || as_srt {
             state.ensure_vad()?;
