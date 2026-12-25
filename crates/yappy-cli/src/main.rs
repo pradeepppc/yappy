@@ -1,3 +1,5 @@
+mod mcp;
+
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,6 +13,7 @@ use yappy_core::models::{
     cache_dir, ensure_moonshine_model, ensure_silero_vad, is_model_cached,
 };
 use yappy_core::moonshine::MoonshineTranscriber;
+use yappy_core::text::{post_process, Vocab};
 use yappy_core::vad::{segment_audio, EndpointConfig, EndpointDetector, SileroVad};
 use yappy_core::{
     format_srt, format_srt_cue, Error, ModelKind, Result, StreamEvent, TranscriptSegment,
@@ -109,6 +112,14 @@ struct Cli {
     #[arg(long, default_value_t = 0.5, value_parser = parse_vad_threshold)]
     vad_threshold: f32,
 
+    /// Strip spoken fillers ("um", "uh", "er", "erm", "hmm", "ah") from transcripts
+    #[arg(long, global = true)]
+    clean: bool,
+
+    /// Path to a custom vocabulary file (`spoken => replacement` per line; defaults to OS config dir `yappy/vocab.txt` if present)
+    #[arg(long, global = true, env = "YAPPY_VOCAB")]
+    vocab: Option<PathBuf>,
+
     /// CPU threads for ONNX Runtime (defaults to min(4, available cores))
     #[arg(long, value_parser = parse_positive_usize, global = true)]
     threads: Option<usize>,
@@ -132,6 +143,8 @@ enum Commands {
         #[command(subcommand)]
         action: ModelAction,
     },
+    /// Run a stdio MCP (Model Context Protocol) server exposing `listen` and `transcribe_file`
+    Mcp,
 }
 
 #[derive(Debug, Subcommand)]
@@ -180,6 +193,14 @@ fn main() -> ExitCode {
     }
 }
 
+fn load_vocab(cli: &Cli) -> Result<Vocab> {
+    if let Some(path) = &cli.vocab {
+        Vocab::from_file(path)
+    } else {
+        Ok(Vocab::load_default_if_present())
+    }
+}
+
 fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
     let threads = cli.threads.unwrap_or_else(default_threads);
 
@@ -187,7 +208,23 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
         Some(Commands::Models { action }) => {
             return run_models_command(action, cli.model, cli.offline);
         }
+        Some(Commands::Mcp) => {
+            let vocab = load_vocab(&cli)?;
+            return mcp::run_stdio(
+                mcp::McpConfig {
+                    model: cli.model.into(),
+                    offline: cli.offline,
+                    threads,
+                    silence_ms: cli.silence_ms,
+                    vad_threshold: cli.vad_threshold,
+                    clean: cli.clean,
+                    vocab,
+                },
+                interrupted,
+            );
+        }
         Some(Commands::File { path, segments }) => {
+            let vocab = load_vocab(&cli)?;
             let kind: ModelKind = cli.model.into();
             let paths = ensure_moonshine_model(kind, cli.offline)?;
             let mut transcriber = MoonshineTranscriber::load(kind, &paths, threads)?;
@@ -205,7 +242,8 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
                 let mut results = Vec::new();
                 for s in speech_segs {
                     let start = Instant::now();
-                    let text = transcriber.transcribe(&s.samples)?;
+                    let raw = transcriber.transcribe(&s.samples)?;
+                    let text = post_process(&raw, cli.clean, &vocab);
                     let inference_ms = start.elapsed().as_millis() as u64;
                     if !text.is_empty() {
                         results.push(TranscriptSegment {
@@ -239,7 +277,8 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
 
             let duration_ms = ((samples.len() as u64) * 1000) / TARGET_SAMPLE_RATE as u64;
             let start = Instant::now();
-            let text = transcriber.transcribe(&samples)?;
+            let raw = transcriber.transcribe(&samples)?;
+            let text = post_process(&raw, cli.clean, &vocab);
             let inference_ms = start.elapsed().as_millis() as u64;
 
             if text.is_empty() {
@@ -262,11 +301,12 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
         None => {}
     }
 
+    let vocab = load_vocab(&cli)?;
     let kind: ModelKind = cli.model.into();
     let model_paths = ensure_moonshine_model(kind, cli.offline)?;
 
     if cli.manual {
-        return run_manual_capture(&cli, kind, model_paths, threads, interrupted);
+        return run_manual_capture(&cli, kind, model_paths, threads, vocab, interrupted);
     }
 
     let vad_path = ensure_silero_vad(cli.offline)?;
@@ -281,7 +321,7 @@ fn run(cli: Cli, interrupted: Arc<AtomicBool>) -> Result<()> {
     // Open the mic first so a mic/permission error exits cleanly without leaving
     // a detached ONNX Runtime worker thread mid-initialization.
     let mut mic = MicCapture::start()?;
-    let mut worker = TranscriptionWorker::spawn(kind, model_paths, threads);
+    let mut worker = TranscriptionWorker::spawn(kind, model_paths, threads, cli.clean, vocab);
 
     if cli.stream {
         eprintln!("yappy: listening (Ctrl+C to stop)...");
@@ -494,6 +534,8 @@ impl TranscriptionWorker {
         kind: ModelKind,
         paths: yappy_core::models::MoonshineModelPaths,
         threads: usize,
+        clean: bool,
+        vocab: Vocab,
     ) -> Self {
         let (job_tx, job_rx) = std::sync::mpsc::channel::<WorkerJob>();
         let (res_tx, res_rx) = std::sync::mpsc::channel::<WorkerResult>();
@@ -526,7 +568,8 @@ impl TranscriptionWorker {
                         start_ms,
                         end_ms,
                     } => {
-                        let text = transcriber.transcribe(&samples).unwrap_or_default();
+                        let raw = transcriber.transcribe(&samples).unwrap_or_default();
+                        let text = post_process(&raw, clean, &vocab);
                         let _ = res_tx.send(WorkerResult::Partial {
                             utterance_id,
                             text,
@@ -541,8 +584,8 @@ impl TranscriptionWorker {
                         end_ms,
                     } => {
                         let start = Instant::now();
-                        let res = transcriber.transcribe(&samples).map(|text| TranscriptSegment {
-                            text,
+                        let res = transcriber.transcribe(&samples).map(|raw| TranscriptSegment {
+                            text: post_process(&raw, clean, &vocab),
                             start_ms,
                             end_ms,
                             model: transcriber.model_name().to_string(),
@@ -612,6 +655,7 @@ fn run_manual_capture(
     kind: ModelKind,
     model_paths: yappy_core::models::MoonshineModelPaths,
     threads: usize,
+    vocab: Vocab,
     interrupted: Arc<AtomicBool>,
 ) -> Result<()> {
     if !io::stdin().is_terminal() {
@@ -673,7 +717,8 @@ fn run_manual_capture(
 
     let duration_ms = ((samples.len() as u64) * 1000) / TARGET_SAMPLE_RATE as u64;
     let start = Instant::now();
-    let text = transcriber.transcribe(&samples)?;
+    let raw = transcriber.transcribe(&samples)?;
+    let text = post_process(&raw, cli.clean, &vocab);
     let inference_ms = start.elapsed().as_millis() as u64;
 
     if text.is_empty() {

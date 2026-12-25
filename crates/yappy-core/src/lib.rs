@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod models;
 pub mod moonshine;
+pub mod text;
 pub mod vad;
 
 use std::sync::{Mutex, OnceLock};

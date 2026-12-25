@@ -23,6 +23,16 @@ pub trait Vad {
     fn reset(&mut self);
 }
 
+impl<V: Vad + ?Sized> Vad for &mut V {
+    fn speech_probability(&mut self, frame: &[f32]) -> Result<f32> {
+        (**self).speech_probability(frame)
+    }
+
+    fn reset(&mut self) {
+        (**self).reset();
+    }
+}
+
 /// Silero VAD v5 running on CPU via ONNX Runtime.
 pub struct SileroVad {
     session: Session,
