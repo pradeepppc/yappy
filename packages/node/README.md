@@ -1,13 +1,11 @@
-# @yappy/node
+# yappy-node
 
 Offline, CPU-only English speech-to-text for Node.js CLIs, Electron apps, and local backends. Zero runtime npm dependencies — wraps the `yappy` binary over JSONL.
 
-## Install (from repo)
+## Install
 
 ```bash
-cd packages/node
-npm install
-npm run build
+npm install yappy-node
 ```
 
 On install, `scripts/install.mjs` downloads and SHA-256-verifies the matching `yappy` binary from GitHub Releases (set `YAPPY_BIN=/path/to/yappy` or `YAPPY_SKIP_DOWNLOAD=1` to use a local binary).
@@ -15,7 +13,7 @@ On install, `scripts/install.mjs` downloads and SHA-256-verifies the matching `y
 ## Usage
 
 ```ts
-import { Yappy } from "@yappy/node";
+import { Yappy } from "yappy-node";
 
 const yappy = new Yappy({ model: "tiny" });
 

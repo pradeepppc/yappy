@@ -1,11 +1,11 @@
 {
-  "name": "@yappy/node",
+  "name": "yappy-node",
   "version": "0.1.0",
   "description": "Offline, CPU-only English speech-to-text SDK for Node.js and desktop apps (wraps the yappy binary)",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/pradeepppc/yappy.git",
+    "url": "git+https://github.com/pradeepppc/yappy.git",
     "directory": "packages/node"
   },
   "publishConfig": {

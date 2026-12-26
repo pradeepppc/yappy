@@ -1,11 +1,11 @@
 {
-  "name": "@yappy/web",
+  "name": "yappy-web",
   "version": "0.1.0",
   "description": "Offline, CPU-only English speech-to-text SDK for web apps (runs Moonshine ONNX in a Web Worker via WASM)",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/pradeepppc/yappy.git",
+    "url": "git+https://github.com/pradeepppc/yappy.git",
     "directory": "packages/web"
   },
   "publishConfig": {

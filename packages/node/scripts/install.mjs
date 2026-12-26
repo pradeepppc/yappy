@@ -101,14 +101,14 @@ async function main() {
   }
 
   if (!REPO_RE.test(REPO)) {
-    console.warn(`[@yappy/node] Ignoring invalid YAPPY_REPO value: ${REPO}`);
+    console.warn(`[yappy-node] Ignoring invalid YAPPY_REPO value: ${REPO}`);
     return;
   }
 
   const info = resolveTarget();
   if (!info) {
     console.warn(
-      `[@yappy/node] No prebuilt binary for ${process.platform}/${process.arch}; build from source or set YAPPY_BIN.`,
+      `[yappy-node] No prebuilt binary for ${process.platform}/${process.arch}; build from source or set YAPPY_BIN.`,
     );
     return;
   }
@@ -121,7 +121,7 @@ async function main() {
   const pkg = JSON.parse(readFileSync(join(PKG_ROOT, "package.json"), "utf8"));
   const rawVersion = process.env.YAPPY_VERSION || String(pkg.version);
   if (!VERSION_RE.test(rawVersion)) {
-    console.warn(`[@yappy/node] Ignoring invalid YAPPY_VERSION value: ${rawVersion}`);
+    console.warn(`[yappy-node] Ignoring invalid YAPPY_VERSION value: ${rawVersion}`);
     return;
   }
   const tag = rawVersion.startsWith("v") ? rawVersion : `v${rawVersion}`;
@@ -199,13 +199,13 @@ async function main() {
     renameSync(stagedBin, destBin);
   } catch (err) {
     if (err instanceof ChecksumError) {
-      console.error(`[@yappy/node] ${err.message}`);
+      console.error(`[yappy-node] ${err.message}`);
       process.exitCode = 1;
       return;
     }
     // Do not fail `npm install` in offline/dev environments where no release tag exists yet.
     console.warn(
-      `[@yappy/node] Could not download prebuilt binary (${err instanceof Error ? err.message : String(err)}). ` +
+      `[yappy-node] Could not download prebuilt binary (${err instanceof Error ? err.message : String(err)}). ` +
         `Build from source or set YAPPY_BIN.`,
     );
   } finally {

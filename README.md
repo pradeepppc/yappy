@@ -108,11 +108,9 @@ curl -s -X POST --data-binary @clip.m4a "http://127.0.0.1:8787/transcribe?ext=m4
 
 ## SDKs (same event contract everywhere)
 
-The SDK packages live in `packages/` in this repository (publishing to npm and PyPI after `v0.1.0`):
-
-- **Node.js / Electron ([packages/node](./packages/node)):** `@yappy/node` — zero-dependency TypeScript wrapper (`listen`, `stream`, `transcribeFile`) with `AbortSignal` support and an install-time SHA-256-verified binary downloader (`YAPPY_BIN`, `YAPPY_SKIP_DOWNLOAD`, `YAPPY_VERSION`, `YAPPY_REPO`).
-- **Python ([packages/python](./packages/python)):** `yappy-stt` — zero-dependency stdlib wrapper (`listen`, `stream`, `transcribe_file`) with a `yappy-download` SHA-256-verified binary downloader.
-- **Web / Browser ([packages/web](./packages/web)):** `@yappy/web` — runs Moonshine ONNX 100% client-side in a Web Worker via WebAssembly with RMS energy VAD (cached in the browser after first load).
+- **Node.js / Electron ([packages/node](./packages/node)):** `npm install yappy-node` — zero-dependency TypeScript wrapper (`listen`, `stream`, `transcribeFile`) with `AbortSignal` support and an install-time SHA-256-verified binary downloader (`YAPPY_BIN`, `YAPPY_SKIP_DOWNLOAD`, `YAPPY_VERSION`, `YAPPY_REPO`).
+- **Python ([packages/python](./packages/python)):** `yappy-stt` (`pip install ./packages/python && yappy-download`) — zero-dependency stdlib wrapper (`listen`, `stream`, `transcribe_file`) with a SHA-256-verified binary downloader.
+- **Web / Browser ([packages/web](./packages/web)):** `npm install yappy-web` — runs Moonshine ONNX 100% client-side in a Web Worker via WebAssembly with RMS energy VAD (cached in the browser after first load).
 
 ## Build from source
 

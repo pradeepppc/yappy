@@ -36,12 +36,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Build & test @yappy/node
+      - name: Build & test yappy-node
         working-directory: packages/node
         env:
           YAPPY_SKIP_DOWNLOAD: "1"
         run: npm install --no-audit --no-fund && npm run build && npm test
-      - name: Build & test @yappy/web
+      - name: Build & test yappy-web
         working-directory: packages/web
         run: npm install --no-audit --no-fund && npm run build && npm test
 

@@ -1,6 +1,12 @@
-# @yappy/web
+# yappy-web
 
 100% client-side, CPU-only English speech-to-text for any web app. Runs Moonshine ONNX (~30 MB `tiny` or ~57 MB `base`) inside a Web Worker via WebAssembly with RMS energy VAD, cached in the browser after first load — zero backend server, zero API keys, zero GPU required.
+
+## Install
+
+```bash
+npm install yappy-web
+```
 
 ## Run the browser demo locally
 
@@ -15,7 +21,7 @@ python3 -m http.server 8080
 ## Usage (with Vite / webpack / esbuild)
 
 ```ts
-import { YappyWeb } from "@yappy/web";
+import { YappyWeb } from "yappy-web";
 
 const yappy = new YappyWeb({ model: "tiny", live: true });
 

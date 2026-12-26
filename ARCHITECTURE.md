@@ -147,9 +147,9 @@ All upstream URLs are pinned to immutable git commits/tags with hardcoded SHA-25
 
 1. **CLIs & scripts:** Pipe `yappy` directly, parse `--json` / `--live --json`, or call `yappy serve` over local HTTP.
 2. **AI agents:** Connect `yappy mcp` over stdio MCP (`listen` and `transcribe_file`).
-3. **Node.js / Electron (`packages/node`, `@yappy/node`):** Zero-dependency TypeScript wrapper exposing `listen()`, `stream()` (`AsyncGenerator` + `AbortSignal`), `transcribeFile()`, `downloadModel()`, and `listModels()` with a SHA-256-verified prebuilt binary downloader.
+3. **Node.js / Electron (`packages/node`, `yappy-node`):** Zero-dependency TypeScript wrapper exposing `listen()`, `stream()` (`AsyncGenerator` + `AbortSignal`), `transcribeFile()`, `downloadModel()`, and `listModels()` with a SHA-256-verified prebuilt binary downloader.
 4. **Python (`packages/python`, `yappy-stt`):** Zero-dependency stdlib wrapper exposing `listen()`, `stream()` (with `threading.Event` cancellation), `transcribe_file()`, `download_model()`, and `list_models()` with a SHA-256-verified prebuilt binary downloader.
-5. **Websites (`packages/web`, `@yappy/web`):** Runs pinned Moonshine ONNX weights 100% client-side in a serialized Web Worker via `@huggingface/transformers` (WASM, cached by the browser), using an `AudioWorklet` + muted `GainNode` sink for mic capture and emitting the same `partial`/`final` event schema.
+5. **Websites (`packages/web`, `yappy-web`):** Runs pinned Moonshine ONNX weights 100% client-side in a serialized Web Worker via `@huggingface/transformers` (WASM, cached by the browser), using an `AudioWorklet` + muted `GainNode` sink for mic capture and emitting the same `partial`/`final` event schema.
 
 ---
 
@@ -167,7 +167,7 @@ yappy/
 │   ├── yappy-core/                  # Audio capture/decode, anti-aliased resampler, Silero VAD v5, Moonshine ONNX, text post-processing
 │   └── yappy-cli/                   # CLI, non-blocking live worker, MCP server, warm HTTP server
 └── packages/
-    ├── node/                        # @yappy/node TypeScript SDK + binary installer
+    ├── node/                        # yappy-node TypeScript SDK + binary installer
     ├── python/                      # yappy-stt Python SDK + binary installer
-    └── web/                         # @yappy/web browser WASM SDK + standalone demo
+    └── web/                         # yappy-web browser WASM SDK + standalone demo
 ```
